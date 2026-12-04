@@ -31,7 +31,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Drive Watch 365")]
 [assembly: AssemblyProduct("Drive Watch 365")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 namespace DriveWatch
 {
@@ -65,6 +65,20 @@ namespace DriveWatch
         public string Date;
         public int Temp, Life;
         public long Poh, Realloc, Pending, Uncorr, Crc;
+        public string At;            // time of the latest check that day
+        public string Since, Found;  // if a count went up that day: last seen lower at Since, first seen higher at Found
+    }
+
+    // The alert rules, adjustable in the Settings window and saved with the history.
+    public class Rules
+    {
+        public int RedJump = 8;          // this many new bad sectors / errors ...
+        public int RedJumpDays = 7;      // ... within this many days is RED
+        public int RedRepeatDays = 3;    // so is going up on this many separate days within two weeks
+        public int RedHoldDays = 7;      // quiet days before RED cools to amber
+        public int AmberHoldDays = 60;   // quiet days (since the last rise) before amber cools to green
+        public int HddTemp = 55, SsdTemp = 70;
+        public int CheckHours = 24;      // how often to check while the PC stays on (24 = once a day)
     }
 
     public class Day
@@ -96,6 +110,7 @@ namespace DriveWatch
         public List<Ev> Events = new List<Ev>();
         public List<string> LastMissing = new List<string>();   // old field, no longer used
         public List<Incident> Incidents = new List<Incident>();
+        public Rules Rules = new Rules();
         public bool TrayHintShown;
     }
 
@@ -127,6 +142,8 @@ namespace DriveWatch
                         if (s.Events == null) s.Events = new List<Ev>();
                         if (s.LastMissing == null) s.LastMissing = new List<string>();
                         if (s.Incidents == null) s.Incidents = new List<Incident>();
+                        if (s.Rules == null) s.Rules = new Rules();
+                        FillTimes(s);
                         foreach (Day d in s.Days.Values)
                         {
                             if (d.Present == null) d.Present = new List<string>();
@@ -141,6 +158,29 @@ namespace DriveWatch
                 try { File.Copy(FilePath, FilePath + ".bad", true); } catch { }
             }
             return new Store();
+        }
+
+        // Readings saved by version 1.0 have no times. Recover them from the day records and, for the day a
+        // count went up, from the health record written at that moment.
+        static void FillTimes(Store s)
+        {
+            foreach (Drive d in s.Drives.Values)
+            {
+                if (d.Trend == null) { d.Trend = new List<Reading>(); continue; }
+                for (int i = 0; i < d.Trend.Count; i++)
+                {
+                    Reading r = d.Trend[i]; Day day;
+                    if (r.At != null) continue;
+                    if (s.Days.TryGetValue(r.Date, out day)) r.At = day.CheckedAt;
+                    if (i == 0) continue;
+                    Reading p = d.Trend[i - 1];
+                    if (r.Realloc <= p.Realloc && r.Pending <= p.Pending && r.Uncorr <= p.Uncorr && r.Crc <= p.Crc) continue;
+                    Incident n = s.Incidents.Where(x => x.Key == d.Key && x.Type == "health" && x.Start != null && x.Start.StartsWith(r.Date))
+                        .OrderBy(x => x.Start).FirstOrDefault();
+                    r.Found = n != null ? n.Start : r.At;
+                    r.Since = p.At;
+                }
+            }
         }
 
         public static void Save(Store s)
@@ -299,9 +339,11 @@ namespace DriveWatch
         static int Int(object o) { if (o == null) return -1; try { return Convert.ToInt32(o); } catch { return -1; } }
         static long Lng(object o) { if (o == null) return -1; try { return Convert.ToInt64(o); } catch { return -1; } }
 
+        public static Rules Rules = new Rules();   // the person's alert settings
+
         public static int TempLimit(Drive d)
         {
-            return d.Media == "SSD" ? 70 : 55;   // degrees C at which a warning is logged
+            return d.Media == "SSD" ? Rules.SsdTemp : Rules.HddTemp;   // degrees C at which a warning is logged
         }
 
         static Attr Find(Smart s, int id) { return s.Attrs.FirstOrDefault(a => a.Id == id); }
@@ -340,24 +382,80 @@ namespace DriveWatch
         {
             switch (attrId) { case 5: return RA; case 197: return PE; case 198: case 187: return UN; case 199: return CR; default: return null; }
         }
-        static List<Reading> Window(Drive d, Func<Reading, long> sel, int days)
+        // One increase in a counter between two readings. It happened somewhere between Since and Found.
+        public class Step
         {
-            DateTime from = DateTime.Today.AddDays(-days);
-            return d.Trend.Where(t => sel(t) >= 0 && Fmt.Parse(t.Date) >= from).ToList();
+            public DateTime Date, Since, Found;   // Date = the day of the reading that showed it
+            public long Before, After;
+            public long By { get { return After - Before; } }
+            // the calendar day it most likely happened (the daily check runs just after midnight, so the day before)
+            public DateTime Happened { get { return Since != DateTime.MinValue && Since < Found ? Since.AddTicks((Found - Since).Ticks / 2).Date : Date.Date; } }
         }
-        // how much the count went up over the last N days (0 if it did not, or there is no history yet)
-        public static long Delta(Drive d, Func<Reading, long> sel, int days)
+
+        public static List<Step> Steps(Drive d, Func<Reading, long> sel)
         {
-            List<Reading> w = Window(d, sel, days);
-            return w.Count < 2 ? 0 : Math.Max(0, sel(w[w.Count - 1]) - sel(w[0]));
+            List<Reading> w = d.Trend.Where(t => sel(t) >= 0).ToList();
+            List<Step> res = new List<Step>();
+            for (int i = 1; i < w.Count; i++)
+            {
+                if (sel(w[i]) <= sel(w[i - 1])) continue;
+                Step s = new Step { Date = Fmt.Parse(w[i].Date), Before = sel(w[i - 1]), After = sel(w[i]) };
+                s.Found = Fmt.Parse(w[i].Found ?? w[i].At ?? w[i].Date);
+                s.Since = Fmt.Parse(w[i].Since ?? w[i - 1].At ?? w[i - 1].Date);
+                res.Add(s);
+            }
+            return res;
         }
-        // on how many separate days the count went up
-        public static int Rises(Drive d, Func<Reading, long> sel, int days)
+
+        // Is this rise big enough, or one of enough repeated rises, to be RED?
+        static bool Serious(List<Step> s, int i)
         {
-            List<Reading> w = Window(d, sel, days); int n = 0;
-            for (int i = 1; i < w.Count; i++) if (sel(w[i]) > sel(w[i - 1])) n++;
-            return n;
+            DateTime jumpFrom = s[i].Date.AddDays(-(Rules.RedJumpDays - 1)), repeatFrom = s[i].Date.AddDays(-13);
+            long jumped = 0; int times = 0;
+            for (int j = 0; j <= i; j++)
+            {
+                if (s[j].Date >= jumpFrom) jumped += s[j].By;
+                if (s[j].Date >= repeatFrom) times++;
+            }
+            return jumped >= Rules.RedJump || times >= Rules.RedRepeatDays;
         }
+        public static bool SeriousAt(List<Step> s, int i, Func<Reading, long> sel) { return sel != CR && Serious(s, i); }   // cable errors never go red
+
+        public static Step LastRise(Drive d, Func<Reading, long> sel) { return Steps(d, sel).LastOrDefault(); }
+        public static Step LastSerious(Drive d, Func<Reading, long> sel)
+        {
+            List<Step> s = Steps(d, sel);
+            for (int i = s.Count - 1; i >= 0; i--) if (SeriousAt(s, i, sel)) return s[i];
+            return null;
+        }
+        public static bool TodaysRiseIsSerious(Drive d, Func<Reading, long> sel)
+        {
+            List<Step> s = Steps(d, sel);
+            return s.Count > 0 && s[s.Count - 1].Date == DateTime.Today && SeriousAt(s, s.Count - 1, sel);
+        }
+        static int Ago(DateTime day) { return (int)(DateTime.Today - day.Date).TotalDays; }
+
+        // 3 = red, 2 = amber, 0 = quiet. Both colours cool down when nothing new shows up.
+        public static int Heat(Drive d, Func<Reading, long> sel)
+        {
+            Step bad = LastSerious(d, sel);
+            if (bad != null && Ago(bad.Date) < Rules.RedHoldDays) return 3;
+            Step any = LastRise(d, sel);
+            return any != null && Ago(any.Date) < Rules.AmberHoldDays ? 2 : 0;
+        }
+        public static DateTime RedUntil(Drive d, Func<Reading, long> sel) { return LastSerious(d, sel).Date.AddDays(Rules.RedHoldDays); }
+        public static DateTime AmberUntil(Drive d, Func<Reading, long> sel) { return LastRise(d, sel).Date.AddDays(Rules.AmberHoldDays); }
+
+        // pending sectors above zero stay amber until they have been quiet as long as anything else
+        public static bool PendingFresh(Drive d)
+        {
+            if (d.Smart == null || d.Smart.Pending <= 0) return false;
+            Step r = LastRise(d, PE);
+            Reading first = d.Trend.FirstOrDefault(t => t.Pending > 0);
+            DateTime since = r != null ? r.Date : (first != null ? Fmt.Parse(first.Date) : DateTime.Today);
+            return Ago(since) < Rules.AmberHoldDays;
+        }
+
         // days since the count last went up (or since we first looked, if it never has)
         public static int SteadyDays(Drive d, Func<Reading, long> sel)
         {
@@ -367,9 +465,8 @@ namespace DriveWatch
             for (int i = 1; i < w.Count; i++) if (sel(w[i]) > sel(w[i - 1])) last = i;
             return (int)(DateTime.Today - Fmt.Parse(w[last].Date)).TotalDays;
         }
-        // fast climbing: 8+ in a week, or rising on 3+ separate days in two weeks
-        public static bool Climbing(Drive d, Func<Reading, long> sel) { return Delta(d, sel, 7) >= 8 || Rises(d, sel, 14) >= 3; }
-        public static bool RoseRecently(Drive d, Func<Reading, long> sel) { return Rises(d, sel, 30) > 0; }
+        public static bool Climbing(Drive d, Func<Reading, long> sel) { return Heat(d, sel) == 3; }
+        public static bool RoseRecently(Drive d, Func<Reading, long> sel) { return Heat(d, sel) >= 2; }
 
         // 0 = no data, 1 = looks fine, 2 = caution, 3 = alert
         public static int Level(Drive d)
@@ -379,7 +476,7 @@ namespace DriveWatch
             if (s.PredictFail || s.Attrs.Any(a => a.Thresh > 0 && a.Value > 0 && a.Value <= a.Thresh)) return 3;
             if (Climbing(d, RA) || Climbing(d, PE) || Climbing(d, UN) || (s.Life >= 0 && s.Life <= 10)) return 3;
             if (RoseRecently(d, RA) || RoseRecently(d, PE) || RoseRecently(d, UN) || RoseRecently(d, CR)
-                || s.Pending > 0 || (s.Life >= 0 && s.Life <= 20) || s.Temp >= TempLimit(d)) return 2;
+                || PendingFresh(d) || (s.Life >= 0 && s.Life <= 20) || s.Temp >= TempLimit(d)) return 2;
             return 1;
         }
 
@@ -626,6 +723,7 @@ namespace DriveWatch
                 case "Daily": return "Daily check";
                 case "Manual": return "Manual check";
                 case "Snap": return "Daily check";   // screenshot runs only
+                case "Auto": return "Automatic check";
                 default: return "Check";
             }
         }
@@ -1208,7 +1306,7 @@ namespace DriveWatch
         {
             for (int i = 90; i >= stopDaysAgo; i--)
                 d.Trend.Add(new Reading { Date = D(i), Temp = baseTemp + (i * 7) % 5 - 2, Life = life0 < 0 ? -1 : life0 + i / 30, Poh = d.Smart.PowerOnHours - i * 24,
-                    Realloc = realloc(i), Pending = 0, Uncorr = 0, Crc = crc(i) });
+                    Realloc = realloc(i), Pending = 0, Uncorr = 0, Crc = crc(i), At = T(i, 0, 3) });
         }
 
         static Incident Inc(Drive d, string type, string start, string end, string endKind, string kind, string seen, string note)
@@ -1233,7 +1331,8 @@ namespace DriveWatch
             f.Smart = Sm("smart", 32, 24560, 220, 0, 0, 0, 5, -1);       Trend(f, 0, 32, i => 0, i => i >= 25 ? 0 : (i >= 20 ? 1 : (i >= 15 ? 2 : (i >= 10 ? 3 : (i >= 5 ? 4 : 5)))), -1);
             g.Smart = Sm("smart", 38, 38120, 265, 0, 0, 0, 0, -1);       Trend(g, 4, 38, i => 0, i => 0, -1);
             h.Smart = Sm("smart", 31, 14120, 150, 0, 0, 0, 0, 88);       Trend(h, 0, 31, i => 0, i => 0, 88);
-            j.Smart = Sm("windows", 29, 5120, -1, -1, -1, 0, -1, -1);    Trend(j, 0, 29, i => -1, i => -1, -1);
+            j.Smart = Sm("windows", 29, 5120, -1, -1, -1, 16, -1, -1);   Trend(j, 0, 29, i => -1, i => -1, -1);
+            foreach (Reading t in j.Trend) t.Uncorr = string.CompareOrdinal(t.Date, D(2)) >= 0 ? 16 : 0;   // 16 errors found in one go
             foreach (Drive x in new Drive[] { c, d, e, f, g, h, j }) s.Drives[x.Key] = x;
 
             // 30 days of daily checks: the archive drive has been gone for the last 4, the old-backups drive had one slow morning
@@ -1252,9 +1351,10 @@ namespace DriveWatch
             s.Incidents.Add(Inc(old, "missing", T(75, 8, 2), T(73, 19, 40), "removed", "Daily", T(76, 22, 5), null));
             s.Incidents.Add(Inc(g, "missing", T(41, 8, 2), T(38, 19, 0), "back", "Startup", T(42, 22, 10), null));
             s.Incidents.Add(Inc(f, "late", T(12, 8, 2), T(12, 8, 2), "back", "Startup", null, "Not there on the first look after startup; showed up on try 2 of 4 (about 30 seconds later)."));
-            s.Incidents.Add(Inc(f, "health", T(15, 8, 2), T(15, 8, 2), "info", "Daily", null, "Cable/connection errors (often a loose or bad cable) went from 1 to 2."));
-            s.Incidents.Add(Inc(f, "health", T(10, 8, 2), T(10, 8, 2), "info", "Daily", null, "Cable/connection errors (often a loose or bad cable) went from 2 to 3."));
-            s.Incidents.Add(Inc(f, "health", T(5, 8, 2), T(5, 8, 2), "info", "Daily", null, "Cable/connection errors (often a loose or bad cable) went from 3 to 4."));
+            s.Incidents.Add(Inc(f, "health", T(14, 0, 3), T(14, 0, 3), "info", "Daily", null, "Cable/connection errors (often a loose or bad cable) went from 2 to 3 (+1)."));
+            s.Incidents.Add(Inc(f, "health", T(9, 0, 3), T(9, 0, 3), "info", "Daily", null, "Cable/connection errors (often a loose or bad cable) went from 3 to 4 (+1)."));
+            s.Incidents.Add(Inc(f, "health", T(4, 0, 3), T(4, 0, 3), "info", "Daily", null, "Cable/connection errors (often a loose or bad cable) went from 4 to 5 (+1)."));
+            s.Incidents.Add(Inc(j, "health", T(2, 0, 3), T(2, 0, 3), "bad", "Daily", null, "Uncorrected read errors went from 0 to 16 (+16). That is enough for a red alert under your rules."));
             s.Incidents.Add(Inc(g, "missing", T(4, 8, 2), null, null, "Startup", T(5, 22, 10), null));
             s.Events.Add(new Ev { At = T(1, 8, 2), Level = "warn", Text = "Daily check: 6 of 7 drives showing. Still missing: Archive (4 days)" });
             s.Events.Add(new Ev { At = T(2, 8, 2), Level = "warn", Text = "Daily check: 6 of 7 drives showing. Still missing: Archive (3 days)" });
@@ -1401,8 +1501,12 @@ namespace DriveWatch
             d = drive; store = s;
             changes = s.Incidents.Where(i => i.Key == d.Key && i.Type == "health").OrderByDescending(i => i.Start).Take(8).ToList();
             int attrs = d.Smart != null && d.Smart.Ok ? d.Smart.Attrs.Count : 0;
-            float h = 16 + 36 + 28 + 28 + 70;                      // header + verdict
-            if (attrs > 0 || (d.Smart != null && d.Smart.Ok)) h += 2 * 88 + 12 + 170 + 20;   // tiles + charts
+            float h = 16 + 36 + 28 + 28 + 80;                      // header + verdict
+            if (d.Smart != null && d.Smart.Ok)                     // tiles + charts
+            {
+                int all = Counted().Count, charts = Counted().Count(WorthCharting);
+                h += 2 * 88 + 22 + 164 + (all > 0 ? 26 + charts * 144 + (all > charts ? 28 : 0) : 0);
+            }
             if (attrs > 0) h += 46 + attrs * 26 + 20;               // attribute table
             h += 40 + Math.Max(1, changes.Count) * 26 + 30;         // changes on record
             Height = (int)(h * U);
@@ -1420,21 +1524,32 @@ namespace DriveWatch
             object[][] counters = {
                 new object[] { "reallocated sectors", Health.RA, s.Reallocated },
                 new object[] { "sectors waiting to be remapped", Health.PE, s.Pending },
-                new object[] { "uncorrectable sectors", Health.UN, s.Uncorrectable },
+                new object[] { s.Source == "windows" ? "uncorrected read errors" : "uncorrectable sectors", Health.UN, s.Uncorrectable },
                 new object[] { "cable errors", Health.CR, s.Crc } };
+            DateTime redUntil = DateTime.MinValue, yellowUntil = DateTime.MinValue;
             foreach (object[] c in counters)
             {
                 string name = (string)c[0]; Func<Reading, long> sel = (Func<Reading, long>)c[1]; long cur = (long)c[2];
                 if (cur < 0) continue;
-                if (cur > 0 && Health.Climbing(d, sel)) bits.Add(name + " climbing fast (+" + Health.Delta(d, sel, 7) + " in the last week)");
-                else if (Health.RoseRecently(d, sel)) bits.Add(name + " rose recently (+" + Health.Delta(d, sel, 30) + " in 30 days)");
-                else if (cur > 0 && sel == Health.PE) bits.Add(cur + " " + name + " (these usually clear or get remapped; watch whether it grows)");
+                int heat = Health.Heat(d, sel);
+                if (heat >= 2)
+                {
+                    Health.Step st = heat == 3 ? Health.LastSerious(d, sel) : Health.LastRise(d, sel);
+                    bits.Add("+" + st.By + " " + name + " on " + Fmt.DateOnly(st.Happened));
+                    if (heat == 3 && Health.RedUntil(d, sel) > redUntil) redUntil = Health.RedUntil(d, sel);
+                    if (Health.AmberUntil(d, sel) > yellowUntil) yellowUntil = Health.AmberUntil(d, sel);
+                }
+                else if (cur > 0 && sel == Health.PE && Health.PendingFresh(d)) bits.Add(cur + (cur == 1 ? " sector" : " sectors") + " waiting to be remapped (these usually clear or get remapped; watch whether it grows)");
                 else if (cur > 0) notes.Add(cur + " " + name + ", steady for " + Math.Max(1, Health.SteadyDays(d, sel)) + " days");
             }
             if (s.Life >= 0 && s.Life <= 20) bits.Add("SSD life left " + s.Life + "%");
             if (s.Temp >= Health.TempLimit(d)) bits.Add("running hot at " + s.Temp + "°C");
             if (level == 1) return "Looks healthy." + (notes.Count > 0 ? " Not climbing: " + string.Join(";  ", notes.ToArray()) + "." : " Nothing in the drive's own health data is a concern.");
-            return (level == 3 ? "ALERT: " : "Caution: ") + string.Join(";  ", bits.ToArray()) + ".";
+            string cools = "";
+            bool otherRed = s.PredictFail || (s.Life >= 0 && s.Life <= 10) || s.Attrs.Any(a => a.Thresh > 0 && a.Value > 0 && a.Value <= a.Thresh);
+            if (redUntil != DateTime.MinValue && !otherRed) cools = "  Red until " + Fmt.DateOnly(redUntil) + ", then yellow until " + Fmt.DateOnly(yellowUntil) + ", if nothing new shows up.";
+            else if (level == 2 && yellowUntil != DateTime.MinValue) cools = "  Yellow until " + Fmt.DateOnly(yellowUntil) + " if nothing new shows up.";
+            return (level == 3 ? "ALERT: " : "Caution: ") + string.Join(";  ", bits.ToArray()) + "." + cools;
         }
 
         void Tile(Graphics g, RectangleF r, string label, string value, string sub, Color vc)
@@ -1448,18 +1563,119 @@ namespace DriveWatch
             Theme.Txt(g, sub, fSm, Theme.Muted, r.X + 14 * u, r.Y + 62 * u, r.Width - 24 * u);
         }
 
-        // A counter tile: green at 0, calm when steady, amber when it rose lately, red when climbing fast.
+        // A counter tile: green at 0, calm when steady, yellow or red while a rise is still recent.
         void Counter(Graphics g, RectangleF r, string label, long val, Func<Reading, long> sel, string zeroSub)
         {
-            Color c = Theme.Muted; string sub = zeroSub;
+            Color c = Theme.Muted; string sub = val < 0 ? "this drive does not report it" : zeroSub;
             if (val >= 0)
             {
-                if (val > 0 && Health.Climbing(d, sel)) { c = Theme.Bad; sub = "climbing: +" + Health.Delta(d, sel, 7) + " this week"; }
-                else if (Health.RoseRecently(d, sel)) { c = Theme.Warn; sub = "rose +" + Health.Delta(d, sel, 30) + " in 30 days"; }
-                else if (val > 0) { c = Theme.Text; sub = d.Trend.Count(t => sel(t) >= 0) < 2 ? "watching for changes" : "steady for " + Math.Max(1, Health.SteadyDays(d, sel)) + " days"; }
+                int heat = Health.Heat(d, sel);
+                if (heat >= 2)
+                {
+                    Health.Step st = heat == 3 ? Health.LastSerious(d, sel) : Health.LastRise(d, sel);
+                    c = heat == 3 ? Theme.Bad : Theme.Warn;
+                    DateTime till = heat == 3 ? Health.RedUntil(d, sel) : Health.AmberUntil(d, sel);
+                    sub = "+" + st.By + " on " + st.Happened.ToString("MMM d", CultureInfo.InvariantCulture) + "  ·  " + (heat == 3 ? "red to " : "yellow to ") + till.ToString("MMM d", CultureInfo.InvariantCulture);
+                }
+                else if (val > 0)
+                {
+                    c = sel == Health.PE && Health.PendingFresh(d) ? Theme.Warn : Theme.Text;
+                    sub = d.Trend.Count(t => sel(t) >= 0) < 2 ? "watching for changes" : "steady for " + Math.Max(1, Health.SteadyDays(d, sel)) + " days";
+                }
                 else c = Theme.Ok;
             }
             Tile(g, r, label, val < 0 ? "n/a" : val.ToString("N0", CultureInfo.InvariantCulture), sub, c);
+        }
+
+        // the counters this drive actually reports: { chart title, value now, selector }
+        List<object[]> Counted()
+        {
+            Smart s = d.Smart; List<object[]> r = new List<object[]>();
+            if (s == null || !s.Ok) return r;
+            if (s.Reallocated >= 0) r.Add(new object[] { "REALLOCATED SECTORS", s.Reallocated, Health.RA });
+            if (s.Pending >= 0) r.Add(new object[] { "PENDING SECTORS", s.Pending, Health.PE });
+            if (s.Uncorrectable >= 0) r.Add(new object[] { s.Source == "windows" ? "UNCORRECTED READ ERRORS" : "UNCORRECTABLE SECTORS", s.Uncorrectable, Health.UN });
+            if (s.Crc >= 0) r.Add(new object[] { "CABLE (CRC) ERRORS", s.Crc, Health.CR });
+            return r;
+        }
+
+        // A counter gets its own chart once it has ever found anything; the all-zero ones share one line.
+        bool WorthCharting(object[] c) { return (long)c[1] > 0 || Health.Steps(d, (Func<Reading, long>)c[2]).Count > 0; }
+
+        void Centered(Graphics g, string text, Font f, Color c, float cx, float y)
+        {
+            using (Brush b = new SolidBrush(c))
+            using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
+            {
+                sf.Alignment = StringAlignment.Center;
+                g.DrawString(text, f, b, new RectangleF(cx - 40 * U, y, 80 * U, f.Height + 2), sf);
+            }
+        }
+
+        // One bar per day on which new ones appeared; the small marks along the bottom are the days that were checked.
+        void CounterChart(Graphics g, RectangleF r, string title, long val, Func<Reading, long> sel)
+        {
+            float u = U;
+            using (GraphicsPath p = Theme.Round(r, 10 * u))
+            using (Brush b = new SolidBrush(Theme.Card))
+            using (Pen pen = new Pen(Theme.Line, 1f * u)) { g.FillPath(b, p); g.DrawPath(pen, p); }
+            Theme.Txt(g, title, fPill, Theme.Muted, r.X + 14 * u, r.Y + 9 * u, r.Width / 2);
+
+            List<Reading> pts = d.Trend.Where(t => sel(t) >= 0).ToList();
+            DateTime today = DateTime.Today;
+            DateTime first = pts.Count > 0 ? Fmt.Parse(pts[0].Date).Date : today;
+            int days = Math.Max(30, Math.Min(365, (int)(today - first).TotalDays + 1));
+            DateTime start = today.AddDays(1 - days);
+            List<Health.Step> steps = Health.Steps(d, sel);
+            long added = 0, biggest = 1;
+            foreach (Health.Step st in steps) if (st.Happened >= start) { added += st.By; biggest = Math.Max(biggest, st.By); }
+            using (Brush b = new SolidBrush(val > 0 ? Theme.Text : Theme.Ok))
+            using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
+            {
+                sf.Alignment = StringAlignment.Far;
+                g.DrawString("now " + val.ToString("N0", CultureInfo.InvariantCulture) + (added > 0 ? "   ·   +" + added.ToString("N0", CultureInfo.InvariantCulture) + " new in the last " + days + " days" : ""),
+                    fS, b, new RectangleF(r.X + r.Width / 3, r.Y + 7 * u, r.Width * 2 / 3 - 14 * u, fS.Height + 2), sf);
+            }
+
+            float px = r.X + 14 * u, pw = r.Width - 28 * u, baseY = r.Y + 86 * u, maxH = 40 * u, dw = pw / days;
+            using (Pen lp = new Pen(Theme.Line, 1f * u)) g.DrawLine(lp, px, baseY, px + pw, baseY);
+            using (Brush tick = new SolidBrush(Theme.Muted))
+                foreach (Reading t in pts)
+                {
+                    int i = (int)(Fmt.Parse(t.Date).Date - start).TotalDays;
+                    if (i >= 0) g.FillRectangle(tick, px + i * dw + u, baseY + u, Math.Max(1.5f * u, dw - 2 * u), 2 * u);
+                }
+            List<float> labels = new List<float>();
+            for (int k = 0; k < steps.Count; k++)
+            {
+                Health.Step st = steps[k];
+                if (st.Happened < start) continue;
+                int i = (int)(st.Happened - start).TotalDays;
+                float bw = Math.Max(6 * u, Math.Min(26 * u, dw - 2 * u)), h = Math.Max(5 * u, maxH * st.By / biggest), cx = px + i * dw + dw / 2;
+                Color col = Health.SeriousAt(steps, k, sel) ? Theme.Bad : Theme.Warn;
+                using (Brush b = new SolidBrush(col)) g.FillRectangle(b, cx - bw / 2, baseY - h, bw, h);
+                if (labels.Count == 0 || cx - labels[labels.Count - 1] > 46 * u)
+                {
+                    Centered(g, "+" + st.By.ToString("N0", CultureInfo.InvariantCulture), fPill, col, cx, baseY - h - 16 * u);
+                    Centered(g, Fmt.DateOnly(st.Happened), fSm, Theme.Text, cx, baseY + 5 * u);
+                    labels.Add(cx);
+                }
+            }
+            if (labels.All(x => x > px + 90 * u)) Theme.Txt(g, Fmt.DateOnly(start), fSm, Theme.Muted, px, baseY + 5 * u, 80 * u);
+            if (labels.All(x => x < px + pw - 80 * u)) Centered(g, "Today", fSm, Theme.Muted, px + pw - 20 * u, baseY + 5 * u);
+
+            string cap;
+            if (steps.Count == 0)
+                cap = pts.Count == 0 ? "No readings yet." : val == 0 ? "None found since the first reading on " + Fmt.DateOnly(first) + "."
+                    : "Already " + val.ToString("N0", CultureInfo.InvariantCulture) + " at the first reading on " + Fmt.DateOnly(first) + "; nothing new since.";
+            else
+            {
+                Health.Step st = steps[steps.Count - 1];
+                int quiet = (int)(today - st.Date.Date).TotalDays;
+                cap = "Last: +" + st.By + " (" + st.Before + " to " + st.After + "), found between " + Fmt.WhenFull(st.Since) + " and " + Fmt.WhenFull(st.Found) + ".   "
+                    + (quiet <= 0 ? "Found today." : "Nothing new in the " + quiet + (quiet == 1 ? " day" : " days") + " since.");
+            }
+            Theme.Txt(g, cap, fSm, Theme.Muted, r.X + 14 * u, r.Bottom - 22 * u, r.Width - 24 * u);
         }
 
         void Spark(Graphics g, RectangleF r, string title, Func<Reading, double> sel, Color col, string unit)
@@ -1507,14 +1723,14 @@ namespace DriveWatch
 
             int lv; string verdict = Verdict(out lv);
             Color vc = lv == 3 ? Theme.Bad : lv == 2 ? Theme.Warn : lv == 1 ? Theme.Ok : Theme.Muted;
-            RectangleF vr = new RectangleF(mx, y, w, 56 * u);
+            RectangleF vr = new RectangleF(mx, y, w, 66 * u);
             using (GraphicsPath p = Theme.Round(vr, 12 * u))
             using (Brush b = new SolidBrush(Theme.Mix(vc, Theme.Card, 0.14)))
             using (Pen pen = new Pen(Theme.Mix(vc, Theme.Card, 0.55), 1.2f * u)) { g.FillPath(b, p); g.DrawPath(pen, p); }
             using (Brush b = new SolidBrush(vc)) g.FillEllipse(b, vr.X + 16 * u, vr.Y + 22 * u, 12 * u, 12 * u);
             using (Brush b = new SolidBrush(Theme.Text))
                 g.DrawString(verdict, fS, b, new RectangleF(vr.X + 40 * u, vr.Y + 8 * u, vr.Width - 54 * u, vr.Height - 12 * u));
-            y += 70 * u;
+            y += 80 * u;
 
             if (have)
             {
@@ -1525,18 +1741,34 @@ namespace DriveWatch
                 Tile(g, new RectangleF(mx, y, tileW, th), "Temperature", s.Temp < 0 ? "n/a" : s.Temp + "°C", "warning level " + lim + "°C", s.Temp >= lim ? Theme.Warn : (s.Temp < 0 ? Theme.Muted : Theme.Text));
                 Tile(g, new RectangleF(mx + (tileW + gap), y, tileW, th), "Power-on time", s.PowerOnHours < 0 ? "n/a" : N(s.PowerOnHours) + " h", s.PowerOnHours < 0 ? "" : "about " + Fmt.Hours(s.PowerOnHours), Theme.Text);
                 Tile(g, new RectangleF(mx + 2 * (tileW + gap), y, tileW, th), "Power cycles", N(s.PowerCycles), "times it was switched on", Theme.Text);
-                Tile(g, new RectangleF(mx + 3 * (tileW + gap), y, tileW, th), "SSD life left", s.Life < 0 ? (d.Media == "SSD" ? "n/a" : "—") : s.Life + "%", d.Media == "SSD" ? "of its rated life" : "only SSDs report this", s.Life >= 0 && s.Life <= 20 ? Theme.Warn : Theme.Text);
+                Tile(g, new RectangleF(mx + 3 * (tileW + gap), y, tileW, th), "SSD life left", s.Life < 0 || d.Media == "HDD" || string.IsNullOrEmpty(d.Media) ? (d.Media == "SSD" ? "n/a" : "—") : s.Life + "%", d.Media == "SSD" ? "of its rated life" : "only SSDs report this", d.Media == "SSD" && s.Life >= 0 && s.Life <= 20 ? Theme.Warn : Theme.Text);
                 y += th + gap;
                 Counter(g, new RectangleF(mx, y, tileW, th), "Reallocated sectors", s.Reallocated, Health.RA, "none: bad spots swapped out");
                 Counter(g, new RectangleF(mx + (tileW + gap), y, tileW, th), "Pending sectors", s.Pending, Health.PE, "none: nothing waiting");
-                Counter(g, new RectangleF(mx + 2 * (tileW + gap), y, tileW, th), "Uncorrectable", s.Uncorrectable, Health.UN, "none: nothing lost");
+                Counter(g, new RectangleF(mx + 2 * (tileW + gap), y, tileW, th), s.Source == "windows" ? "Uncorrected reads" : "Uncorrectable", s.Uncorrectable, Health.UN, "none: nothing lost");
                 Counter(g, new RectangleF(mx + 3 * (tileW + gap), y, tileW, th), "Cable errors (CRC)", s.Crc, Health.CR, "none: cable looks fine");
                 y += th + 12 * u;
 
-                float cw = (w - gap) / 2, ch = 170 * u;
-                Spark(g, new RectangleF(mx, y, cw, ch), "TEMPERATURE OVER TIME", t => t.Temp > 0 ? t.Temp : -1, Theme.Accent, "°C");
-                Spark(g, new RectangleF(mx + cw + gap, y, cw, ch), "REALLOCATED + PENDING SECTORS OVER TIME", t => (t.Realloc < 0 && t.Pending < 0) ? -1 : Math.Max(0, t.Realloc) + Math.Max(0, t.Pending), Theme.Warn, "");
-                y += ch + 20 * u;
+                List<object[]> counted = Counted();
+                if (counted.Count > 0)
+                {
+                    Theme.Txt(g, "BAD SECTORS AND ERRORS OVER TIME  ·  a bar marks the day new ones appeared", fPill, Theme.Muted, mx, y + 4 * u, w);
+                    y += 26 * u;
+                    foreach (object[] c in counted.Where(WorthCharting))
+                    {
+                        CounterChart(g, new RectangleF(mx, y, w, 134 * u), (string)c[0], (long)c[1], (Func<Reading, long>)c[2]);
+                        y += 144 * u;
+                    }
+                    string[] clean = counted.Where(c => !WorthCharting(c)).Select(c => ((string)c[0]).ToLowerInvariant().Replace("(crc)", "(CRC)")).ToArray();
+                    if (clean.Length > 0)
+                    {
+                        using (Brush b = new SolidBrush(Theme.Ok)) g.FillEllipse(b, mx + 2 * u, y + 5 * u, 9 * u, 9 * u);
+                        Theme.Txt(g, "Nothing ever found: " + string.Join(", ", clean) + ".", fS, Theme.Text, mx + 20 * u, y + u, w - 20 * u);
+                        y += 28 * u;
+                    }
+                }
+                Spark(g, new RectangleF(mx, y + 4 * u, w, 140 * u), "TEMPERATURE OVER TIME", t => t.Temp > 0 ? t.Temp : -1, Theme.Accent, "°C");
+                y += 164 * u;
             }
 
             if (have && s.Attrs.Count > 0)
@@ -1606,6 +1838,79 @@ namespace DriveWatch
         }
     }
 
+    // ------------------------------------------------------------------ settings window
+
+    class RulesForm : Form
+    {
+        public Rules Result;
+        List<NumericUpDown> boxes = new List<NumericUpDown>();
+
+        public RulesForm(Rules r, Icon icon)
+        {
+            Text = "Settings"; Icon = icon; BackColor = Theme.Bg; ForeColor = Theme.Text; Font = Theme.F(13, FontStyle.Regular);
+            FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(Theme.Sc(640), Theme.Sc(588));
+            int y = Theme.Sc(18);
+            y = Head("RED ALERT: bad sectors and read errors", y);
+            y = Row("Red when this many new ones appear...", r.RedJump, 1, 100000, y);
+            y = Row("...within this many days", r.RedJumpDays, 1, 90, y);
+            y = Row("Also red when a count goes up on this many days in two weeks", r.RedRepeatDays, 2, 14, y);
+            y = Head("COOLING DOWN: when nothing new shows up", y + Theme.Sc(8));
+            y = Row("Red drops to yellow after this many quiet days", r.RedHoldDays, 1, 365, y);
+            y = Row("Yellow drops to green after this many quiet days", r.AmberHoldDays, 1, 1000, y);
+            y = Head("TEMPERATURE AND CHECKING", y + Theme.Sc(8));
+            y = Row("Hard drive temperature warning (°C)", r.HddTemp, 30, 80, y);
+            y = Row("SSD temperature warning (°C)", r.SsdTemp, 40, 100, y);
+            y = Row("Check every this many hours (24 = once a day)", r.CheckHours, 1, 24, y);
+            Label note = new Label { Text = "Quiet days are counted from the last time a number went up. A missing drive, and Windows' own failure warning, stay red whatever is set here. "
+                    + "Checking more often narrows down when something happened, but may wake sleeping drives.",
+                ForeColor = Theme.Muted, BackColor = Color.Transparent, Font = Theme.F(12, FontStyle.Regular), Location = new Point(Theme.Sc(22), y + Theme.Sc(8)), Size = new Size(Theme.Sc(596), Theme.Sc(60)) };
+            Controls.Add(note);
+            int by = Theme.Sc(534);
+            Button def = Btn("Restore defaults", Theme.Card, Theme.Sc(22), by, Theme.Sc(160));
+            def.Click += delegate { Fill(new Rules()); };
+            Button ok = Btn("Save", Theme.Accent, Theme.Sc(408), by, Theme.Sc(100));
+            ok.DialogResult = DialogResult.OK;
+            ok.Click += delegate { Result = Read(); };
+            Button cancel = Btn("Cancel", Theme.Card, Theme.Sc(518), by, Theme.Sc(100));
+            cancel.DialogResult = DialogResult.Cancel;
+            AcceptButton = ok; CancelButton = cancel;
+        }
+
+        int Head(string text, int y)
+        {
+            Controls.Add(new Label { Text = text, ForeColor = Theme.Muted, BackColor = Color.Transparent, Font = Theme.F(11, FontStyle.Bold), AutoSize = true, Location = new Point(Theme.Sc(22), y) });
+            return y + Theme.Sc(28);
+        }
+        int Row(string text, int value, int min, int max, int y)
+        {
+            Controls.Add(new Label { Text = text, ForeColor = Theme.Text, BackColor = Color.Transparent, Location = new Point(Theme.Sc(22), y + Theme.Sc(4)), Size = new Size(Theme.Sc(480), Theme.Sc(24)) });
+            NumericUpDown n = new NumericUpDown { Minimum = min, Maximum = max, Value = Math.Max(min, Math.Min(max, value)), Location = new Point(Theme.Sc(518), y), Width = Theme.Sc(100), BackColor = Theme.Card, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, TextAlign = HorizontalAlignment.Right };
+            boxes.Add(n); Controls.Add(n);
+            return y + Theme.Sc(38);
+        }
+        Button Btn(string text, Color back, int x, int y, int w)
+        {
+            Button b = new Button { Text = text, FlatStyle = FlatStyle.Flat, BackColor = back, ForeColor = Color.White, Size = new Size(w, Theme.Sc(36)), Location = new Point(x, y), UseVisualStyleBackColor = false };
+            b.FlatAppearance.BorderColor = back == Theme.Accent ? Theme.Accent : Theme.Line;
+            Controls.Add(b);
+            return b;
+        }
+        void Fill(Rules r)
+        {
+            int[] v = { r.RedJump, r.RedJumpDays, r.RedRepeatDays, r.RedHoldDays, r.AmberHoldDays, r.HddTemp, r.SsdTemp, r.CheckHours };
+            for (int i = 0; i < v.Length; i++) boxes[i].Value = v[i];
+        }
+        Rules Read()
+        {
+            Func<int, int> v = i => (int)boxes[i].Value;
+            Rules r = new Rules { RedJump = v(0), RedJumpDays = v(1), RedRepeatDays = v(2), RedHoldDays = v(3), AmberHoldDays = v(4), HddTemp = v(5), SsdTemp = v(6), CheckHours = v(7) };
+            r.AmberHoldDays = Math.Max(r.AmberHoldDays, r.RedHoldDays);   // red can never outlast yellow
+            return r;
+        }
+    }
+
     // ------------------------------------------------------------------ main window + tray
 
     enum Status { Unknown, Ok, Missing, Retrying, Error }
@@ -1624,7 +1929,7 @@ namespace DriveWatch
         bool taskExists; Panel adminBar;
         Status status = Status.Unknown;
 
-        Surface head; Label lblTitle, lblSub; Button btnCheck, btnHistory; CheckBox chkAuto;
+        Surface head; Label lblTitle, lblSub; Button btnCheck, btnHistory, btnRules; CheckBox chkAuto;
         Banner banner; DriveGrid grid; Panel gridHost; EventList events;
         NotifyIcon tray; ContextMenuStrip trayMenu; ToolStripMenuItem miAuto;
         System.Windows.Forms.Timer retryTimer, dailyTimer;
@@ -1637,6 +1942,7 @@ namespace DriveWatch
         {
             startHidden = hidden; snapPath = snap; test = testMode;
             store = Program.Demo ? Demo.Build() : Persist.Load();
+            Health.Rules = store.Rules;
             ImportOld();
             Theme.Init();
             Text = "Drive Watch 365";
@@ -1671,7 +1977,11 @@ namespace DriveWatch
             btnHistory.FlatAppearance.BorderColor = Theme.Line;
             btnHistory.FlatAppearance.MouseOverBackColor = Theme.Line;
             btnHistory.Click += delegate { ShowHistory(); };
-            head.Controls.AddRange(new Control[] { lblTitle, lblSub, btnCheck, chkAuto, btnHistory });
+            btnRules = new Button { Text = "Settings", FlatStyle = FlatStyle.Flat, BackColor = Theme.Card, ForeColor = Theme.Text, Font = Theme.F(13, FontStyle.Bold), Size = new Size(Theme.Sc(100), Theme.Sc(38)), Cursor = Cursors.Hand, UseVisualStyleBackColor = false };
+            btnRules.FlatAppearance.BorderColor = Theme.Line;
+            btnRules.FlatAppearance.MouseOverBackColor = Theme.Line;
+            btnRules.Click += delegate { ShowRules(); };
+            head.Controls.AddRange(new Control[] { lblTitle, lblSub, btnCheck, chkAuto, btnHistory, btnRules });
             head.Resize += delegate { LayoutHead(); };
 
             banner = new Banner { Dock = DockStyle.Top, Height = Theme.Sc(96) };
@@ -1709,13 +2019,15 @@ namespace DriveWatch
             miNow.Click += delegate { StartCheck("Manual"); };
             ToolStripMenuItem miHist = new ToolStripMenuItem("Problem history");
             miHist.Click += delegate { ShowMain(); ShowHistory(); };
+            ToolStripMenuItem miRules = new ToolStripMenuItem("Settings...");
+            miRules.Click += delegate { ShowMain(); ShowRules(); };
             ToolStripMenuItem miAbout = new ToolStripMenuItem("About Drive Watch 365");
             miAbout.Click += delegate { ShowMain(); ShowAbout(); };
             miAuto = new ToolStripMenuItem("Start with Windows");
             miAuto.Click += delegate { SetAuto(!GetAuto()); SyncAuto(); };
             ToolStripMenuItem miExit = new ToolStripMenuItem("Exit");
             miExit.Click += delegate { ExitApp(); };
-            trayMenu.Items.AddRange(new ToolStripItem[] { miOpen, miNow, miHist, new ToolStripSeparator(), miAuto, new ToolStripSeparator(), miAbout, miExit });
+            trayMenu.Items.AddRange(new ToolStripItem[] { miOpen, miNow, miHist, miRules, new ToolStripSeparator(), miAuto, new ToolStripSeparator(), miAbout, miExit });
             tray = new NotifyIcon { ContextMenuStrip = trayMenu, Text = "Drive Watch 365", Visible = !test };
             tray.DoubleClick += delegate { ShowMain(); };
             tray.BalloonTipClicked += delegate { ShowMain(); };
@@ -1724,7 +2036,13 @@ namespace DriveWatch
             retryTimer = new System.Windows.Forms.Timer { Interval = RetrySeconds * 1000 };
             retryTimer.Tick += delegate { retryTimer.Stop(); RunScan(); };
             dailyTimer = new System.Windows.Forms.Timer { Interval = 5 * 60 * 1000 };
-            dailyTimer.Tick += delegate { if (!checking && !store.Days.ContainsKey(Fmt.DayKey(DateTime.Now))) StartCheck("Daily"); };
+            dailyTimer.Tick += delegate
+            {
+                if (checking) return;
+                Day td;
+                if (!store.Days.TryGetValue(Fmt.DayKey(DateTime.Now), out td)) StartCheck("Daily");
+                else if (store.Rules.CheckHours < 24 && DateTime.Now - Fmt.Parse(td.CheckedAt) >= TimeSpan.FromHours(store.Rules.CheckHours)) StartCheck("Auto");
+            };
             dailyTimer.Start();
 
             taskExists = !test && Startup.Exists();
@@ -1849,6 +2167,7 @@ namespace DriveWatch
             btnCheck.Location = new Point(head.Width - btnCheck.Width - Theme.Sc(24), Theme.Sc(24));
             chkAuto.Location = new Point(btnCheck.Left - chkAuto.Width - Theme.Sc(20), Theme.Sc(32));
             btnHistory.Location = new Point(chkAuto.Left - btnHistory.Width - Theme.Sc(20), Theme.Sc(24));
+            btnRules.Location = new Point(btnHistory.Left - btnRules.Width - Theme.Sc(10), Theme.Sc(24));
         }
 
         // ---- start with Windows
@@ -2005,12 +2324,12 @@ namespace DriveWatch
             AddEvent(bad ? "bad" : "warn", "Health: " + Fmt.Title(k) + " - " + note);
         }
 
-        // A rise is always written down. It only becomes an ALERT when the count is climbing fast.
+        // A rise is always written down. It is only an ALERT when it is big or repeated enough for the red rule.
         void Rise(Drive k, string what, long before, long after, Func<Reading, long> sel, DateTime now)
         {
             if (before < 0 || after <= before) return;
-            bool fast = Health.Climbing(k, sel);
-            AddHealth(k, what + " went from " + before + " to " + after + "." + (fast ? " It is climbing quickly, and a climbing count is the pattern that matters." : ""), fast, now);
+            bool big = Health.TodaysRiseIsSerious(k, sel);
+            AddHealth(k, what + " went from " + before + " to " + after + " (+" + (after - before) + ")." + (big ? " That is enough for a red alert under your rules." : ""), big, now);
         }
 
         void ApplyHealth(Drive k, Smart cur, DateTime now)
@@ -2020,9 +2339,19 @@ namespace DriveWatch
 
             // today's reading goes into the daily trend first, so the rate rules can see it
             string today = Fmt.DayKey(now);
+            Reading before = k.Trend.LastOrDefault();
+            Reading rd = new Reading { Date = today, Temp = cur.Temp, Life = cur.Life, Poh = cur.PowerOnHours, Realloc = cur.Reallocated, Pending = cur.Pending, Uncorr = cur.Uncorrectable, Crc = cur.Crc, At = Fmt.Iso(now) };
+            if (before != null)
+            {
+                bool rose = (before.Realloc >= 0 && rd.Realloc > before.Realloc) || (before.Pending >= 0 && rd.Pending > before.Pending)
+                    || (before.Uncorr >= 0 && rd.Uncorr > before.Uncorr) || (before.Crc >= 0 && rd.Crc > before.Crc);
+                // remember the window in which a rise happened, and keep it through later checks the same day
+                if (before.Date == today && before.Found != null) { rd.Found = before.Found; rd.Since = before.Since; }
+                else if (rose) { rd.Found = rd.At; rd.Since = before.At ?? before.Date; }
+            }
             k.Trend.RemoveAll(r => r.Date == today);
-            k.Trend.Add(new Reading { Date = today, Temp = cur.Temp, Life = cur.Life, Poh = cur.PowerOnHours, Realloc = cur.Reallocated, Pending = cur.Pending, Uncorr = cur.Uncorrectable, Crc = cur.Crc });
-            if (k.Trend.Count > 180) k.Trend.RemoveRange(0, k.Trend.Count - 180);
+            k.Trend.Add(rd);
+            if (k.Trend.Count > 730) k.Trend.RemoveRange(0, k.Trend.Count - 730);
 
             if (cur.PredictFail && (prev == null || !prev.PredictFail))
                 AddHealth(k, "Windows reports this drive is predicted to fail. Back up its data now.", true, now);
@@ -2030,7 +2359,7 @@ namespace DriveWatch
             {
                 Rise(k, "Sectors the drive had to remap (reallocated)", prev.Reallocated, cur.Reallocated, Health.RA, now);
                 Rise(k, "Sectors waiting to be remapped (unreadable right now)", prev.Pending, cur.Pending, Health.PE, now);
-                Rise(k, "Sectors that could not be corrected", prev.Uncorrectable, cur.Uncorrectable, Health.UN, now);
+                Rise(k, cur.Source == "windows" ? "Uncorrected read errors" : "Sectors that could not be corrected", prev.Uncorrectable, cur.Uncorrectable, Health.UN, now);
                 Rise(k, "Cable/connection errors (often a loose or bad cable)", prev.Crc, cur.Crc, Health.CR, now);
             }
             else if (cur.Pending > 0)
@@ -2138,7 +2467,8 @@ namespace DriveWatch
             }
 
             string label = Fmt.KindLabel(kind);
-            if (kind != "Snap")
+            // the extra in-between checks only add to the activity list when something changed
+            if (kind != "Snap" && !(kind == "Auto" && newlyGone.Count == 0 && backAgain.Count == 0))
             {
                 List<string> parts = new List<string>();
                 if (newlyGone.Count > 0) parts.Add("Newly missing: " + string.Join(", ", newlyGone.Select(m => Fmt.Name(m)).ToArray()));
@@ -2180,6 +2510,18 @@ namespace DriveWatch
                 }
             }
             EndCheck();
+        }
+
+        void ShowRules()
+        {
+            using (RulesForm f = new RulesForm(store.Rules, formIcon))
+            {
+                if (f.ShowDialog(this) != DialogResult.OK) return;
+                store.Rules = f.Result; Health.Rules = store.Rules;
+                AddEvent("info", "Alert settings changed.");
+                Persist.Save(store);
+                UpdateUi();
+            }
         }
 
         void ShowAbout()
@@ -2347,7 +2689,8 @@ namespace DriveWatch
             {
                 Form target = this, other = null;
                 string outPath = snapPath;
-                if (Program.HistorySnap != null) { other = new HistoryForm(store, formIcon); outPath = Program.HistorySnap; }
+                if (Program.RulesSnap != null) { other = new RulesForm(store.Rules, formIcon); outPath = Program.RulesSnap; }
+                else if (Program.HistorySnap != null) { other = new HistoryForm(store, formIcon); outPath = Program.HistorySnap; }
                 else if (Program.HealthSnap != null)
                 {
                     Drive pick = null;
@@ -2370,9 +2713,10 @@ namespace DriveWatch
 
     static class Program
     {
-        public const string Version = "1.0.0";
+        public const string Version = "1.1.0";
         public const string HomePage = "https://github.com/imkevinc/drive-watch-365";
         public static bool Demo;                        // --demo: made-up drives, nothing is saved
+        public static string RulesSnap;                 // --snap-rules: picture of the Settings window
         public static string HistorySnap, HealthSnap, SnapDrive;   // --snap-history / --snap-health / --snap-drive: for making screenshots
         public static readonly bool IsAdmin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
         [STAThread]
@@ -2392,6 +2736,7 @@ namespace DriveWatch
                 else if (args[i] == "--snap-health" && i + 1 < args.Length) HealthSnap = args[++i];
                 else if (args[i] == "--snap-drive" && i + 1 < args.Length) SnapDrive = args[++i];
                 else if (args[i] == "--demo") Demo = true;
+                else if (args[i] == "--snap-rules" && i + 1 < args.Length) RulesSnap = args[++i];
                 else if (args[i] == "--setup-admin" && i + 1 < args.Length) setup = args[++i];
                 else if (args[i] == "--health" && i + 1 < args.Length) healthOut = args[++i];
                 else if (args[i] == "--scan" && i + 1 < args.Length) scanOut = args[++i];

@@ -44,18 +44,31 @@ Press **Health** on any drive for temperature, power-on time, power cycles, SSD 
 pending / uncorrectable sectors, cable (CRC) errors, the full attribute table the drive reports, and
 trend charts built from one reading per day.
 
-![Health window](docs/screenshots/health-caution.png)
+![A drive where 16 errors turned up in one day](docs/screenshots/health-jump.png)
+
+Each counter that has ever found something gets its own chart: **one bar on each day new ones appeared**,
+with the small marks along the bottom showing every day the drive was checked. Sixteen errors found in
+one go look very different from sixteen that crept in over a month. The caption gives the window in
+which they were found.
 
 It judges numbers by **how they move**, not by whether they are zero, because a small count that
-holds steady for years is usually fine, and a *climbing* count is the real warning:
+holds steady for months is usually fine, and a *climbing* count is the real warning. Alerts **cool
+down** on their own when nothing new shows up:
 
-- A steady non-zero count is shown calmly ("8 reallocated sectors, steady for 120 days").
-- A count that went up at some point in the last 30 days is a **caution**.
-- Climbing fast (8 or more in a week, or going up on 3+ separate days in two weeks) is an **alert**.
-- Immediate alerts: Windows' own failure prediction, an attribute at its failure limit, SSD life left
-  10% or less.
-- Pending sectors above zero are a caution (they often clear or get remapped; watch whether they grow).
-- Every rise is written to the problem history with the drive's name.
+- **Red** when 8 or more new bad sectors or read errors appear within 7 days, or a count goes up on 3
+  separate days within two weeks.
+- Red drops to **yellow** after 7 quiet days.
+- Yellow drops to **green** after 60 quiet days. A steady non-zero count is then just noted.
+- A smaller rise goes straight to yellow. Cable (CRC) errors never go red. Pending sectors above zero
+  stay yellow until they too have been quiet for 60 days.
+- Red regardless of the clock: Windows' own failure prediction, an attribute at its failure limit, SSD
+  life left 10% or less.
+- Every rise is written to the problem history with the drive's name, and stays there.
+
+All of those numbers, the temperature warnings, and how often it checks are adjustable under
+**Settings**. The health window says when a red or yellow drive will cool down.
+
+![Settings](docs/screenshots/settings.png)
 
 ### Why it needs administrator rights, and how that works
 
@@ -74,7 +87,7 @@ USB enclosures vary: some pass the full SMART table through, some only give Wind
 
 ## Install
 
-1. Download `DriveWatch365-1.0.0.zip` from the [Releases](../../releases) page and unzip it anywhere.
+1. Download `DriveWatch365-1.1.0.zip` from the [Releases](../../releases) page and unzip it anywhere.
 2. Run `DriveWatch365.exe`. Tick **Start with Windows** if you want it at every login.
 3. Optional: **Turn on health details** (see above).
 
@@ -97,7 +110,7 @@ No installs needed. It uses the C# compiler that ships with Windows.
 build.cmd
 ```
 
-The result is `dist\DriveWatch365.exe`. The whole program is one file, `DriveWatch.cs`, written for the
+The result is `dist\DriveWatch365.exe`. `tests\rules.ps1` checks the alert and cool-down rules. The whole program is one file, `DriveWatch.cs`, written for the
 C# 5 compiler that Windows includes.
 
 ## Command line
@@ -108,7 +121,7 @@ C# 5 compiler that Windows includes.
 | `--demo` | Run on made-up demo drives; nothing is read or saved |
 | `--scan out.txt` | Write the list of drives it sees to a file |
 | `--health out.txt` | Write everything it can read about drive health (run as administrator). Handy for bug reports |
-| `--snap out.png` | Render the main window to a picture (with `--snap-history` / `--snap-health` / `--snap-drive` for the other windows) |
+| `--snap out.png` | Render the main window to a picture (with `--snap-history` / `--snap-health` / `--snap-drive` / `--snap-rules` for the other windows) |
 
 Set the environment variable `DRIVEWATCH_DATA` to a folder to keep the history somewhere other than
 `%APPDATA%\DriveWatch365`.

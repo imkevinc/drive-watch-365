@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.0
+
+- **A chart for each bad-sector and error count**: a bar on each day new ones appeared, marks for every
+  day checked, and a caption saying between which two checks they were found.
+- **Alerts cool down by themselves**: red drops to yellow after 7 quiet days, yellow to green after 60.
+  The health window says on which date.
+- **Settings window**: how big or how repeated a rise has to be for red, the cool-down times, temperature
+  warnings, and how often to check (once a day, or as often as hourly).
+- Readings now carry the time they were taken, and two years of them are kept (was 180 days). Existing
+  history is converted automatically.
+- USB drives that only give Windows' counters now call that number "uncorrected read errors", and no
+  longer show an SSD life figure.
+- A one-off pending sector that never changes now goes green after the same quiet period.
+
 ## 1.0.0
 
 First public release.
