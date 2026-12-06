@@ -32,7 +32,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: AssemblyTitle("Drive Watch 365")]
 [assembly: AssemblyProduct("Drive Watch 365")]
-[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
 
 namespace DriveWatch
 {
@@ -48,6 +48,7 @@ namespace DriveWatch
         public List<Reading> Trend = new List<Reading>();   // one reading per day, last 180 days
         [ScriptIgnore] public string Pnp, Index;             // plumbing from the scan, not saved
         public long Size;
+        public ProveState Prove;        // read-prove / write-prove settings and progress, once the person turns it on
     }
 
     // One SMART attribute, as the drive reports it (the same table CrystalDiskInfo shows).
@@ -117,6 +118,7 @@ namespace DriveWatch
         public List<Incident> Incidents = new List<Incident>();
         public Rules Rules = new Rules();
         public bool TrayHintShown;
+        public bool ProveOpen;          // the "Prove this drive" section of the health window is left open
     }
 
     static class Persist
@@ -406,6 +408,433 @@ namespace DriveWatch
                 return null;
             }
         }
+    }
+
+    // ------------------------------------------------------------------ prove a drive (read or write every sector)
+    //
+    // "Read-Prove" reads every sector of a drive and counts the ones that cannot be read. "Write-Prove" ERASES the
+    // drive, writes zeros to every sector, reads them back and counts the ones that fail. Either one works in slices:
+    // a share of the drive per run, picked up where the last run stopped, so a big drive takes many days.
+    // It only ever works on a drive that is plugged in directly (never a USB dock) and, for Write-Prove, that the
+    // person confirmed by typing its serial number. Nothing here advises; it reports what the numbers did.
+
+    public class ProvePass
+    {
+        public int Number;
+        public string Mode, Started, Finished;
+        public int Runs;
+        public long Bad;                               // sectors that failed during the pass
+        public int SectorSize = 512;
+        public long ReallocBefore = -1, PendingBefore = -1, ReallocAfter = -1, PendingAfter = -1;   // the drive's own counters
+        public bool Settle;                            // the "after" counters are filled in by the next health check
+    }
+
+    public class ProveState
+    {
+        public string Mode = "off";                    // "off", "read" or "write"
+        public double Percent;                         // share of the drive per run; 0 = the suggestion
+        public int EveryDays = 1;
+        public string At = "02:00";                    // time of day, HH:mm
+        public bool Confirmed;                         // write: the person typed the serial number
+        public string Next;                            // when the next run is due
+        public int Pass = 1, RunsDone;
+        public long Cursor;                            // bytes of this pass already done
+        public string PassStarted;
+        public long ReallocAtStart = -1, PendingAtStart = -1;
+        public List<long> Bad = new List<long>();      // this pass: byte offset, length, offset, length ...
+        public long BadBytes;
+        public int SectorSize = 512;
+        public string LastRun, LastSkip, LastSkipAt;
+        public double LastSeconds, LastWriteMBps, LastReadMBps;
+        public List<ProvePass> Passes = new List<ProvePass>();
+
+        // While a prove is going, the drive's own counters climb because of it. Alerts stay quiet for that.
+        public bool Quiet(DateTime now)
+        {
+            if (Mode == "off") return false;
+            if (Cursor > 0) return true;
+            return LastRun != null && (now - Fmt.Parse(LastRun)).TotalHours < 36;
+        }
+    }
+
+    public static class ProvePlan
+    {
+        const long Mi = 1024 * 1024;
+        static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+        // About 300 GB per run, as a percent of the drive.
+        public static double DefaultPercent(long size)
+        {
+            if (size <= 0) return 100;
+            double p = 300e9 / size * 100.0;
+            if (p >= 100) return 100;
+            return Math.Max(0.1, Math.Round(p, 1));
+        }
+
+        // Rounded UP to whole megabytes, so that 10% really is 10 runs.
+        public static long SliceBytes(long size, double percent)
+        {
+            if (percent <= 0 || percent > 100) percent = DefaultPercent(size);
+            if (percent >= 100) return size;
+            long b = (long)Math.Ceiling(size * percent / 100.0 / Mi) * Mi;
+            if (b < Mi) b = Mi;
+            return Math.Min(b, size);
+        }
+
+        public static int Runs(long size, double percent)
+        {
+            long s = SliceBytes(size, percent);
+            return s <= 0 ? 0 : (int)((size + s - 1) / s);
+        }
+
+        public static string GB(long bytes)
+        {
+            double g = bytes / 1e9;
+            if (g >= 1000) return Math.Round(g / 1000, 1).ToString("0.#", Inv) + " TB";
+            if (g >= 10) return Math.Round(g).ToString("0", Inv) + " GB";
+            return g.ToString("0.#", Inv) + " GB";
+        }
+
+        // "4 runs: 3 x 300 GB + 1 x 100 GB"
+        public static string Describe(long size, double percent)
+        {
+            long s = SliceBytes(size, percent);
+            int runs = Runs(size, percent);
+            if (runs <= 1) return "1 run: the whole drive (" + GB(size) + ")";
+            long last = size - (runs - 1) * s;
+            string a = GB(s), b = GB(last);
+            if (a == b) return runs + " runs of " + a;
+            return runs + " runs: " + (runs - 1) + " \u00D7 " + a + " + 1 \u00D7 " + b;
+        }
+
+        public static TimeSpan ParseAt(string at)
+        {
+            TimeSpan t;
+            if (!TimeSpan.TryParse(at ?? "", Inv, out t) || t < TimeSpan.Zero || t >= TimeSpan.FromDays(1)) t = TimeSpan.FromHours(2);
+            return t;
+        }
+
+        // The next time of day "at", from now.
+        public static DateTime FirstRun(DateTime now, string at)
+        {
+            DateTime d = now.Date + ParseAt(at);
+            return d > now ? d : d.AddDays(1);
+        }
+
+        // The first slot after now that keeps the every-N-days rhythm. A PC that was off for days runs once, not once per missed day.
+        public static DateTime After(DateTime scheduled, int everyDays, DateTime now)
+        {
+            if (everyDays < 1) everyDays = 1;
+            DateTime n = scheduled.AddDays(everyDays);
+            while (n <= now) n = n.AddDays(everyDays);
+            return n;
+        }
+
+        // Adds ranges (offset, length pairs) and joins ones that touch. Keeps at most 4000 ranges.
+        public static List<long> MergeBad(List<long> a, List<long> b)
+        {
+            List<long> r = new List<long>(a ?? new List<long>());
+            if (b != null)
+                for (int i = 0; i + 1 < b.Count; i += 2)
+                {
+                    if (r.Count >= 2 && r[r.Count - 2] + r[r.Count - 1] == b[i]) r[r.Count - 1] += b[i + 1];
+                    else if (r.Count < 8000) { r.Add(b[i]); r.Add(b[i + 1]); }
+                }
+            return r;
+        }
+
+        static string Plural(int n, string one, string many) { return n + " " + (n == 1 ? one : many); }
+
+        // "Full write completed 3 times over 41 days."
+        public static List<string> Summaries(ProveState p)
+        {
+            List<string> res = new List<string>();
+            foreach (string mode in new string[] { "write", "read" })
+            {
+                List<ProvePass> l = p.Passes.Where(x => x.Mode == mode).ToList();
+                if (l.Count == 0) continue;
+                DateTime first = l.Min(x => Fmt.Parse(x.Started)), last = l.Max(x => Fmt.Parse(x.Finished));
+                int days = Math.Max(1, (last.Date - first.Date).Days);
+                res.Add("Full " + mode + " completed " + (l.Count == 1 ? "once" : l.Count + " times") + " over " + Plural(days, "day", "days") + ".");
+            }
+            return res;
+        }
+
+        public static string PassLine(ProvePass x, ProvePass prev)
+        {
+            DateTime a = Fmt.Parse(x.Started), b = Fmt.Parse(x.Finished);
+            int days = Math.Max(1, (b.Date - a.Date).Days);
+            StringBuilder t = new StringBuilder();
+            t.Append("Pass " + x.Number + " (" + x.Mode + "), " + Fmt.DateOnly(a) + " to " + Fmt.DateOnly(b) + ", " + Plural(days, "day", "days") + ", " + Plural(x.Runs, "run", "runs") + ": ");
+            t.Append(x.Bad.ToString("N0", Inv) + (x.Bad == 1 ? " sector " : " sectors ") + (x.Mode == "write" ? "could not be written or read back as zeros" : "could not be read"));
+            if (prev != null) t.Append(" (pass " + prev.Number + ": " + prev.Bad.ToString("N0", Inv) + ")");
+            t.Append(".");
+            if (x.ReallocBefore >= 0 && x.ReallocAfter >= 0)
+                t.Append(" Reallocated " + x.ReallocBefore.ToString("N0", Inv) + " \u2192 " + x.ReallocAfter.ToString("N0", Inv) + " (" + Delta(x.ReallocAfter - x.ReallocBefore) + ").");
+            if (x.PendingBefore >= 0 && x.PendingAfter >= 0)
+                t.Append(" Pending " + x.PendingBefore.ToString("N0", Inv) + " \u2192 " + x.PendingAfter.ToString("N0", Inv) + " (" + Delta(x.PendingAfter - x.PendingBefore) + ").");
+            if (x.Mode == "write" && x.PendingAfter > 0)
+                t.Append(" " + x.PendingAfter.ToString("N0", Inv) + " sectors were still waiting to be remapped after the full write.");
+            return t.ToString();
+        }
+        static string Delta(long d) { return d > 0 ? "+" + d.ToString("N0", Inv) : (d < 0 ? "\u2212" + (-d).ToString("N0", Inv) : "no change"); }
+
+        public const string WriteFooter = "A drive that does well in one pass can still do differently in the next.";
+        public const string ReadNote = "Counts can move up or down between read-only passes: a sector that would not read once sometimes reads the next time. A small change is normal.";
+    }
+
+    // ---- the engine: reads or writes a device in 1 MB steps, and when a step fails, narrows down which 4 KB blocks failed
+
+    public interface IBlockDevice : IDisposable
+    {
+        long Size { get; }
+        int SectorSize { get; }
+        int LastError { get; }                             // Windows error number of the last failure, 0 if none
+        bool Read(long offset, IntPtr buffer, int count);  // true only if every byte was read
+        bool Write(long offset, IntPtr buffer, int count);
+    }
+
+    public class ProveRun
+    {
+        public bool Write;
+        public long Start, Cursor, Total;                  // the slice began at Start, has got to Cursor, the drive is Total long
+        public int SectorSize = 512;
+        public List<long> Bad = new List<long>();          // found in THIS run: offset, length, offset, length ...
+        public long BadBytes;
+        public long WriteBytes, ReadBytes; public double WriteSeconds, ReadSeconds, Seconds;
+        public string Stopped;                             // null: the slice was finished; otherwise why it was not
+        public ProveRun Copy()
+        {
+            ProveRun r = (ProveRun)MemberwiseClone();
+            r.Bad = new List<long>(Bad);
+            return r;
+        }
+        public long BadSectors { get { return BadBytes / Math.Max(1, SectorSize); } }
+        public double WriteMBps { get { return WriteSeconds > 0 ? WriteBytes / 1e6 / WriteSeconds : 0; } }
+        public double ReadMBps { get { return ReadSeconds > 0 ? ReadBytes / 1e6 / ReadSeconds : 0; } }
+    }
+
+    public static class Prover
+    {
+        public const int Chunk = 1 << 20, Mid = 1 << 16, Unit = 4096;
+
+        static IntPtr Align(IntPtr p) { return new IntPtr((p.ToInt64() + 4095) & ~4095L); }
+
+        static bool AllZero(IntPtr p, int len, long[] tmp)
+        {
+            int n = len / 8;
+            Marshal.Copy(p, tmp, 0, n);
+            for (int i = 0; i < n; i++) if (tmp[i] != 0) return false;
+            for (int i = n * 8; i < len; i++) if (Marshal.ReadByte(p, i) != 0) return false;
+            return true;
+        }
+
+        // Errors that mean "this is not about one bad spot": the drive went away, or Windows refuses to write to it.
+        static bool Fatal(int e) { return e == 2 || e == 3 || e == 5 || e == 19 || e == 21 || e == 55 || e == 1167; }
+        static string FatalText(int e, bool write)
+        {
+            if (e == 19) return "The drive is write-protected (Windows error 19).";
+            if (e == 5) return "Windows would not let the app " + (write ? "write to" : "read") + " the drive (error 5, access denied).";
+            return "The drive stopped answering (Windows error " + e + ").";
+        }
+
+        // Narrow a failed range down to the 4 KB blocks that fail.
+        static void Find(Func<long, int, bool> ok, long off, int len, bool knownBad, Dictionary<long, int> bad, Func<bool> cancel, ProveRun run)
+        {
+            if (!knownBad && ok(off, len)) return;
+            if (len <= Unit) { bad[off] = len; return; }
+            int piece = len > Mid ? Mid : Unit;
+            for (int o = 0; o < len; o += piece)
+            {
+                if (run.Stopped != null) return;
+                if (cancel != null && cancel()) { run.Stopped = "Stopped."; return; }
+                Find(ok, off + o, Math.Min(piece, len - o), false, bad, cancel, run);
+            }
+        }
+
+        // Does one slice: from run.Start up to "budget" bytes, in 1 MB steps. Safe to stop at any time; the next run starts at run.Cursor.
+        public static void Run(IBlockDevice dev, ProveRun run, long budget, Func<bool> cancel, Action<ProveRun> checkpoint, double checkpointSeconds)
+        {
+            bool write = run.Write;
+            int sec = Math.Max(512, dev.SectorSize);
+            run.SectorSize = dev.SectorSize; run.Total = dev.Size;
+            run.Cursor = run.Start = run.Start - run.Start % sec;
+            long end = Math.Min(dev.Size, run.Start + budget);
+            Stopwatch total = Stopwatch.StartNew(), cp = Stopwatch.StartNew(), op = new Stopwatch();
+            IntPtr rawA = IntPtr.Zero, rawB = IntPtr.Zero;
+            try
+            {
+                rawA = Marshal.AllocHGlobal(Chunk + 4096); rawB = Marshal.AllocHGlobal(Chunk + 4096);
+                IntPtr zeros = Align(rawA), rb = Align(rawB);
+                Marshal.Copy(new byte[Chunk], 0, zeros, Chunk);
+                long[] tmp = new long[Chunk / 8];
+                while (run.Cursor < end)
+                {
+                    if (cancel != null && cancel()) { run.Stopped = "Stopped."; break; }
+                    long off = run.Cursor;
+                    int len = (int)Math.Min((long)Chunk, end - off);
+                    len -= len % sec;
+                    if (len <= 0) break;
+                    Dictionary<long, int> bad = new Dictionary<long, int>();
+                    long chunkOff = off;
+                    int fatal = 0;
+
+                    if (write)
+                    {
+                        op.Restart(); bool w = dev.Write(off, zeros, len); op.Stop();
+                        if (w) { run.WriteSeconds += op.Elapsed.TotalSeconds; run.WriteBytes += len; }
+                        else if (Fatal(dev.LastError)) fatal = dev.LastError;
+                        else Find((o, l) => dev.Write(o, IntPtr.Add(zeros, (int)(o - chunkOff)), l), off, len, true, bad, cancel, run);
+                    }
+                    if (fatal == 0 && run.Stopped == null)
+                    {
+                        op.Restart(); bool r = dev.Read(off, rb, len); op.Stop();
+                        if (r) { run.ReadSeconds += op.Elapsed.TotalSeconds; run.ReadBytes += len; }
+                        else if (Fatal(dev.LastError)) fatal = dev.LastError;
+                        if (fatal == 0 && !(r && (!write || AllZero(rb, len, tmp))))
+                        {
+                            if (r)   // it read, but not as zeros: find which blocks
+                            {
+                                for (int o = 0; o < len; o += Unit)
+                                {
+                                    int l = Math.Min(Unit, len - o);
+                                    if (!AllZero(IntPtr.Add(rb, o), l, tmp)) bad[off + o] = l;
+                                }
+                            }
+                            else Find((o, l) => dev.Read(o, IntPtr.Add(rb, (int)(o - chunkOff)), l) && (!write || AllZero(IntPtr.Add(rb, (int)(o - chunkOff)), l, tmp)), off, len, true, bad, cancel, run);
+                        }
+                    }
+                    if (fatal != 0) { run.Stopped = FatalText(fatal, write); break; }
+                    if (run.Stopped != null) break;   // stopped in the middle of a step: that step is done again next time
+
+                    // a step that failed all the way through: is the drive still there at all?
+                    if (bad.Count >= (len + Unit - 1) / Unit)
+                    {
+                        bool alive = dev.Read(0, rb, sec) || dev.Read(Math.Max(0, dev.Size - sec), rb, sec);
+                        if (!alive) { run.Stopped = "The drive stopped answering."; break; }
+                    }
+
+                    long badLen = 0; List<long> found = new List<long>();
+                    foreach (long k in bad.Keys.OrderBy(x => x)) { badLen += bad[k]; found.Add(k); found.Add(bad[k]); }
+                    run.Bad = ProvePlan.MergeBad(run.Bad, found);
+                    run.BadBytes += badLen;
+                    run.Cursor = off + len;
+                    run.Seconds = total.Elapsed.TotalSeconds;
+                    if (checkpoint != null && cp.Elapsed.TotalSeconds >= checkpointSeconds) { checkpoint(run.Copy()); cp.Restart(); }
+                }
+            }
+            finally
+            {
+                if (rawA != IntPtr.Zero) Marshal.FreeHGlobal(rawA);
+                if (rawB != IntPtr.Zero) Marshal.FreeHGlobal(rawB);
+                run.Seconds = total.Elapsed.TotalSeconds;
+            }
+        }
+    }
+
+    // ---- a real drive, opened by its disk number
+
+    static class Native
+    {
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool DeviceIoControl(SafeFileHandle h, uint code, IntPtr input, int inputSize, IntPtr output, int outputSize, out int returned, IntPtr overlapped);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetFilePointerEx(SafeFileHandle h, long distance, IntPtr newPos, uint method);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool ReadFile(SafeFileHandle h, IntPtr buffer, uint count, out uint read, IntPtr overlapped);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool WriteFile(SafeFileHandle h, IntPtr buffer, uint count, out uint written, IntPtr overlapped);
+    }
+
+    public sealed class RawDisk : IBlockDevice
+    {
+        SafeFileHandle h; long size; int sector, lastError;
+        public long Size { get { return size; } }
+        public int SectorSize { get { return sector; } }
+        public int LastError { get { return lastError; } }
+
+        public static RawDisk Open(string diskNumber, bool write, out string error)
+        {
+            error = null;
+            // no buffering and write-through, so what is read and written is really the drive's, not Windows' cache
+            const uint flags = 0x20000000u | 0x80000000u;
+            SafeFileHandle h = Native.CreateFile(@"\\.\PhysicalDrive" + diskNumber, write ? 0xC0000000u : 0x80000000u, 3, IntPtr.Zero, 3, flags, IntPtr.Zero);
+            if (h.IsInvalid) { error = "Windows would not open the drive (error " + Marshal.GetLastWin32Error() + ")."; return null; }
+            IntPtr buf = Marshal.AllocHGlobal(256);
+            try
+            {
+                Marshal.Copy(new byte[256], 0, buf, 256);
+                int got;
+                if (!Native.DeviceIoControl(h, 0x000700A0, IntPtr.Zero, 0, buf, 256, out got, IntPtr.Zero))   // IOCTL_DISK_GET_DRIVE_GEOMETRY_EX
+                { error = "Windows would not say how big the drive is (error " + Marshal.GetLastWin32Error() + ")."; h.Dispose(); return null; }
+                RawDisk d = new RawDisk { h = h, sector = Marshal.ReadInt32(buf, 20), size = Marshal.ReadInt64(buf, 24) };
+                if (d.sector < 512 || d.size <= 0) { error = "Windows gave an odd size for the drive."; h.Dispose(); return null; }
+                return d;
+            }
+            finally { Marshal.FreeHGlobal(buf); }
+        }
+
+        public bool Read(long offset, IntPtr buffer, int count)
+        {
+            uint got;
+            if (!Native.SetFilePointerEx(h, offset, IntPtr.Zero, 0) || !Native.ReadFile(h, buffer, (uint)count, out got, IntPtr.Zero) || got != count)
+            { lastError = Marshal.GetLastWin32Error(); return false; }
+            return true;
+        }
+        public bool Write(long offset, IntPtr buffer, int count)
+        {
+            uint got;
+            if (!Native.SetFilePointerEx(h, offset, IntPtr.Zero, 0) || !Native.WriteFile(h, buffer, (uint)count, out got, IntPtr.Zero) || got != count)
+            { lastError = Marshal.GetLastWin32Error(); return false; }
+            return true;
+        }
+        public void Dispose() { if (h != null) h.Dispose(); }
+    }
+
+    // ---- who may be proved
+
+    public class DiskInfo
+    {
+        public Drive D;                // null if no single drive matches
+        public int Matches, Partitions;
+        public bool Boot;
+    }
+
+    public static class ProveGuard
+    {
+        static bool Has(string letters, string drive)
+        {
+            if (string.IsNullOrEmpty(drive)) return false;
+            return (" " + (letters ?? "").ToUpperInvariant() + " ").Contains(" " + drive.ToUpperInvariant().TrimEnd('\\') + " ");
+        }
+
+        // null = fine to go ahead; otherwise the reason it will not run. Used before turning it on and before EVERY run.
+        public static string Check(bool write, bool confirmed, bool allowVolumes, DiskInfo info, string systemDrive)
+        {
+            if (info == null || info.Matches == 0) return "This drive is not connected right now.";
+            if (info.Matches > 1) return "Two drives look exactly alike to Windows (same model, serial number and size), so the app cannot tell which is which. Nothing was touched.";
+            string bus = info.D.Bus ?? "";
+            if (!(bus == "SATA" || bus == "NVMe" || bus == "SAS" || bus == "ATA"))
+                return bus == "USB"
+                    ? "This drive is connected through USB (a dock, an enclosure or a stick). Plug it straight into the PC first, then try again."
+                    : "The app cannot tell how this drive is connected (" + (bus.Length == 0 ? "unknown" : bus) + "), so it will not run here. It needs a direct SATA, SAS or NVMe connection.";
+            if (!write) return null;
+            if (!confirmed) return "Write-Prove has not been confirmed for this drive.";
+            if (info.Boot || Has(info.D.Letters, systemDrive)) return "This is the drive Windows starts from. It will never be written over.";
+            if (!allowVolumes && (info.Partitions > 0 || !string.IsNullOrWhiteSpace(info.D.Letters)))
+                return "This drive now has a partition or a drive letter" + (string.IsNullOrWhiteSpace(info.D.Letters) ? "" : " (" + info.D.Letters.Trim() + ")")
+                    + ". Something may have been put on it since it was erased, so nothing was written.";
+            return null;
+        }
+    }
+
+    // What the window shows while a run is going (written by the worker, read by the window).
+    public static class ProveLive
+    {
+        public static volatile string Key, Phase;
+        public static volatile ProveRun Run;
     }
 
     // ------------------------------------------------------------------ drive health (SMART)
@@ -716,6 +1145,38 @@ namespace DriveWatch
 
         public static List<Drive> Scan()
         {
+            List<Drive> res = Enumerate();
+            Health.Fill(res);
+            return res;
+        }
+
+        // One drive, found fresh: used right before a prove run to be sure it is still the same drive, and how it is connected.
+        public static DiskInfo Probe(string key)
+        {
+            string bare = key ?? "";
+            int hash = bare.LastIndexOf('#');
+            if (hash > 0 && bare.Substring(hash + 1).All(char.IsDigit)) bare = bare.Substring(0, hash);
+            List<Drive> m = Enumerate().Where(d => d.Key == bare).ToList();
+            DiskInfo info = new DiskInfo { Matches = m.Count };
+            if (m.Count != 1) return info;
+            info.D = m[0];
+            try
+            {
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("SELECT DiskIndex, BootPartition FROM Win32_DiskPartition"))
+                    foreach (ManagementObject o in s.Get())
+                    {
+                        if (Convert.ToString(o["DiskIndex"]) != info.D.Index) continue;
+                        info.Partitions++;
+                        if (o["BootPartition"] != null && Convert.ToBoolean(o["BootPartition"])) info.Boot = true;
+                    }
+            }
+            catch { info.Partitions = 1; info.Boot = true; }   // if Windows would not say, assume the worst
+            return info;
+        }
+
+        // The drives Windows lists, with letters and how they are connected, but no health reading.
+        public static List<Drive> Enumerate()
+        {
             // MSFT_PhysicalDisk knows HDD vs SSD, the bus and the health; it is optional.
             Dictionary<string, int[]> extra = new Dictionary<string, int[]>();
             try
@@ -777,7 +1238,6 @@ namespace DriveWatch
                     res.Add(d);
                 }
             }
-            Health.Fill(res);
             return res;
         }
     }
@@ -856,6 +1316,7 @@ namespace DriveWatch
                 case "Manual": return "Manual check";
                 case "Snap": return "Daily check";   // screenshot runs only
                 case "Auto": return "Automatic check";
+                case "Prove": return "Check after a prove run";
                 default: return "Check";
             }
         }
@@ -1472,6 +1933,14 @@ namespace DriveWatch
             foreach (Reading t in j.Trend) { t.Uncorr = -1; t.WinErr = string.CompareOrdinal(t.Date, D(2)) >= 0 ? 16 : 0; }   // 16 errors found in one go
             foreach (Drive x in new Drive[] { c, d, e, f, g, h, j }) s.Drives[x.Key] = x;
 
+            // a Write-Prove under way on the 4 TB drive: two passes done, the third five runs in
+            ProveState ps = new ProveState { Mode = "write", Percent = 7.5, EveryDays = 1, At = "02:00", Confirmed = true, Pass = 3, RunsDone = 5,
+                Cursor = 5L * 300059000000L, PassStarted = T(6, 2, 0), Next = Fmt.Iso(Now.Date.AddDays(1).AddHours(2)), LastRun = T(0, 2, 0), LastSeconds = 6900,
+                LastWriteMBps = 118, LastReadMBps = 131, ReallocAtStart = 0, PendingAtStart = 0 };
+            ps.Passes.Add(new ProvePass { Number = 1, Mode = "write", Started = T(33, 2, 0), Finished = T(20, 6, 0), Runs = 14, Bad = 16, ReallocBefore = 0, ReallocAfter = 0, PendingBefore = 16, PendingAfter = 0 });
+            ps.Passes.Add(new ProvePass { Number = 2, Mode = "write", Started = T(19, 2, 0), Finished = T(7, 6, 0), Runs = 14, Bad = 0, ReallocBefore = 0, ReallocAfter = 0, PendingBefore = 0, PendingAfter = 0 });
+            d.Prove = ps;
+
             // 30 days of daily checks: the archive drive has been gone for the last 4, the old-backups drive had one slow morning
             for (int i = 29; i >= 0; i--)
             {
@@ -1952,10 +2421,240 @@ namespace DriveWatch
         }
     }
 
+    // What the "Prove this drive" section asks of the main window.
+    interface IProveHost
+    {
+        string ProveSave(Drive d, string mode, double percent, int days, string at);   // null = saved, "" = the person cancelled, otherwise the reason it was refused
+        string ProveRunNow(Drive d);                                                  // null = started, otherwise the reason
+        void ProveStop();
+    }
+
+    // The collapsible "Prove this drive" group at the bottom of the health window. Closed unless the person opened it before.
+    class ProvePanel : Panel
+    {
+        Store store; Drive d; IProveHost host;
+        Button head; Panel body;
+        RadioButton rOff, rRead, rWrite;
+        Label intro, lblMode, lblPerRun, lblPct, lblPlan, lblSug, lblEvery, lblDays, lblWhy, lblStatus, lblResults;
+        NumericUpDown nPct, nDays; DateTimePicker tAt;
+        Button bSave, bRun, bStop;
+        System.Windows.Forms.Timer tick;
+        bool open, blocked;
+
+        public ProvePanel(Store s, Drive drive, IProveHost h, bool openNow)
+        {
+            store = s; d = drive; host = h; open = openNow;
+            Dock = DockStyle.Bottom; BackColor = Theme.Bg;
+            head = new Button { Dock = DockStyle.Top, Height = Theme.Sc(36), FlatStyle = FlatStyle.Flat, BackColor = Theme.Card, ForeColor = Theme.Text, Font = Theme.F(13, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft, Cursor = Cursors.Hand, UseVisualStyleBackColor = false, Padding = new Padding(Theme.Sc(14), 0, 0, 0) };
+            head.FlatAppearance.BorderColor = Theme.Line; head.FlatAppearance.MouseOverBackColor = Theme.Line;
+            head.Click += delegate { open = !open; store.ProveOpen = open; Persist.Save(store); Apply(); };
+            body = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Bg };
+
+            intro = L("Reads or writes every sector of the drive, a slice per run, and counts the sectors that fail. The drive has to be plugged straight into the PC (not a USB dock), and Drive Watch 365 has to be running with administrator rights.", true);
+            rOff = Rad("Off"); rRead = Rad("Read-Prove"); rWrite = Rad("Write-Prove");
+            lblMode = L("", true);
+            lblPerRun = L("Per run:", false); lblPct = L("% of the drive", false); lblPlan = L("", false); lblSug = L("", true);
+            nPct = new NumericUpDown { DecimalPlaces = 1, Increment = 0.5m, Minimum = 0.1m, Maximum = 100m, Width = Theme.Sc(80), BackColor = Theme.Card, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, TextAlign = HorizontalAlignment.Right };
+            lblEvery = L("Every", false); lblDays = L("days at", false);
+            nDays = new NumericUpDown { Minimum = 1, Maximum = 90, Width = Theme.Sc(60), BackColor = Theme.Card, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, TextAlign = HorizontalAlignment.Right };
+            tAt = new DateTimePicker { Format = DateTimePickerFormat.Custom, CustomFormat = "h:mm tt", ShowUpDown = true, Width = Theme.Sc(110) };
+            bSave = Btn("Save settings", Theme.Accent, 150); bRun = Btn("Run a slice now", Theme.Card, 160); bStop = Btn("Stop", Theme.Card, 90);
+            lblWhy = L("", false); lblWhy.ForeColor = Theme.Warn;
+            lblStatus = L("", false); lblResults = L("", true);
+            body.Controls.AddRange(new Control[] { intro, rOff, rRead, rWrite, lblMode, lblPerRun, nPct, lblPct, lblPlan, lblSug, lblEvery, nDays, lblDays, tAt, bSave, bRun, bStop, lblWhy, lblStatus, lblResults });
+
+            ProveState p = d.Prove ?? new ProveState();
+            (p.Mode == "write" ? rWrite : (p.Mode == "read" ? rRead : rOff)).Checked = true;
+            nPct.Value = (decimal)Math.Max(0.1, Math.Min(100, p.Percent > 0 ? p.Percent : ProvePlan.DefaultPercent(d.Size)));
+            nDays.Value = Math.Max(1, Math.Min(90, p.EveryDays));
+            tAt.Value = DateTime.Today + ProvePlan.ParseAt(p.At);
+            blocked = (!Program.IsAdmin && !Program.Demo) || d.Bus == "USB";   // (the demo shows the controls as they look when they work, but does nothing)
+            lblWhy.Text = !Program.IsAdmin && !Program.Demo ? "Needs administrator rights: press \"Turn on health details\" at the top of this window."
+                : (d.Bus == "USB" ? "This drive is connected through USB (a dock, an enclosure or a stick). Plug it straight into the PC to use this." : "");
+
+            rOff.CheckedChanged += delegate { ModeChanged(); }; rRead.CheckedChanged += delegate { ModeChanged(); }; rWrite.CheckedChanged += delegate { ModeChanged(); };
+            nPct.ValueChanged += delegate { PlanText(); };
+            bSave.Click += delegate { if (host != null) Save(); };
+            bRun.Click += delegate { if (host == null) return; string why = host.ProveRunNow(d); if (!string.IsNullOrEmpty(why)) Warn(why); Refresh2(); };
+            bStop.Click += delegate { if (host == null) return; host.ProveStop(); Refresh2(); };
+            body.Resize += delegate { LayoutBody(); };
+            tick = new System.Windows.Forms.Timer { Interval = 2000 };
+            tick.Tick += delegate { Refresh2(); };
+            Controls.Add(body); Controls.Add(head);
+            Disposed += delegate { tick.Dispose(); };
+            ModeChanged();
+            Apply();
+        }
+
+        Label L(string text, bool muted)
+        {
+            return new Label { Text = text, AutoSize = false, ForeColor = muted ? Theme.Muted : Theme.Text, BackColor = Color.Transparent, Font = Theme.F(muted ? 12 : 13, FontStyle.Regular) };
+        }
+        RadioButton Rad(string text)
+        {
+            return new RadioButton { Text = text, AutoSize = true, ForeColor = Theme.Text, BackColor = Color.Transparent, Font = Theme.F(13, FontStyle.Bold), Cursor = Cursors.Hand };
+        }
+        Button Btn(string text, Color back, int w)
+        {
+            Button b = new Button { Text = text, FlatStyle = FlatStyle.Flat, BackColor = back, ForeColor = Color.White, Size = new Size(Theme.Sc(w), Theme.Sc(34)), UseVisualStyleBackColor = false, Cursor = Cursors.Hand };
+            b.FlatAppearance.BorderColor = back == Theme.Accent ? Theme.Accent : Theme.Line;
+            return b;
+        }
+        void Warn(string text) { MessageBox.Show(this, text, "Prove this drive", MessageBoxButtons.OK, MessageBoxIcon.Information); }
+
+        string SelMode() { return rWrite.Checked ? "write" : (rRead.Checked ? "read" : "off"); }
+
+        void ModeChanged()
+        {
+            string m = SelMode();
+            lblMode.Text = m == "write" ? "ERASES EVERYTHING on this drive. Writes zeros to every sector, then reads them back. You will be asked to type the drive's serial number before anything is erased."
+                : (m == "read" ? "Reads every sector and counts the ones that cannot be read. Changes nothing on the drive."
+                : "Nothing runs on this drive.");
+            lblMode.ForeColor = m == "write" ? Theme.Warn : Theme.Muted;
+            bool on = m != "off" && !blocked;
+            nPct.Enabled = nDays.Enabled = tAt.Enabled = on;
+            rRead.Enabled = rWrite.Enabled = !blocked;
+            bSave.Enabled = !blocked || m == "off";
+            PlanText();
+            LayoutBody();
+        }
+
+        void PlanText()
+        {
+            double pct = (double)nPct.Value;
+            lblPlan.Text = ProvePlan.Describe(d.Size, pct);
+            lblSug.Text = "Suggested: " + ProvePlan.DefaultPercent(d.Size).ToString("0.#", CultureInfo.InvariantCulture) + "% is about 300 GB per run.";
+        }
+
+        void Save()
+        {
+            string why = host.ProveSave(d, SelMode(), (double)nPct.Value, (int)nDays.Value, tAt.Value.ToString("HH:mm", CultureInfo.InvariantCulture));
+            if (why == null)
+                Warn(SelMode() == "off" || d.Prove == null || string.IsNullOrEmpty(d.Prove.Next) ? "Turned off."
+                    : "Saved. The next run is " + Fmt.WhenFull(Fmt.Parse(d.Prove.Next)) + ", or press \"Run a slice now\".");
+            else if (why.Length > 0) Warn(why);
+            Refresh2();
+        }
+
+        void Apply()
+        {
+            int hh = head.Height;
+            body.Visible = open;
+            int full = Math.Min(Theme.Sc(430), Math.Max(Theme.Sc(240), (Parent != null ? Parent.ClientSize.Height : Theme.Sc(780)) * 55 / 100));
+            Height = open ? hh + full : hh;
+            head.Text = (open ? "▾   " : "▸   ") + "Prove this drive: read or write every sector" + Chip();
+            if (open) { tick.Start(); Refresh2(); } else tick.Stop();
+            LayoutBody();
+        }
+
+        string Chip()
+        {
+            ProveState p = d.Prove;
+            if (p == null || p.Mode == "off") return "";
+            return "      " + (p.Mode == "write" ? "Write-Prove" : "Read-Prove") + " on, pass " + p.Pass;
+        }
+
+        void LayoutBody()
+        {
+            if (body == null || !open) return;
+            int w = Math.Max(Theme.Sc(300), body.ClientSize.Width - Theme.Sc(44)), x = Theme.Sc(20), y = Theme.Sc(12);
+            y = Wrap(intro, x, y, w) + Theme.Sc(12);
+            rOff.Location = new Point(x, y); rRead.Location = new Point(x + Theme.Sc(90), y); rWrite.Location = new Point(x + Theme.Sc(240), y);
+            y += Theme.Sc(32);
+            y = Wrap(lblMode, x, y, w) + Theme.Sc(12);
+            lblPerRun.Location = new Point(x, y + Theme.Sc(4)); lblPerRun.Size = new Size(Theme.Sc(66), Theme.Sc(24));
+            nPct.Location = new Point(x + Theme.Sc(70), y);
+            lblPct.Location = new Point(x + Theme.Sc(160), y + Theme.Sc(4)); lblPct.Size = new Size(Theme.Sc(110), Theme.Sc(24));
+            lblPlan.Location = new Point(x + Theme.Sc(280), y + Theme.Sc(4)); lblPlan.Size = new Size(Math.Max(Theme.Sc(200), w - Theme.Sc(280)), Theme.Sc(24));
+            y += Theme.Sc(30);
+            lblSug.Location = new Point(x + Theme.Sc(70), y); lblSug.Size = new Size(w - Theme.Sc(70), Theme.Sc(20));
+            y += Theme.Sc(30);
+            lblEvery.Location = new Point(x, y + Theme.Sc(4)); lblEvery.Size = new Size(Theme.Sc(46), Theme.Sc(24));
+            nDays.Location = new Point(x + Theme.Sc(50), y);
+            lblDays.Location = new Point(x + Theme.Sc(118), y + Theme.Sc(4)); lblDays.Size = new Size(Theme.Sc(64), Theme.Sc(24));
+            tAt.Location = new Point(x + Theme.Sc(186), y);
+            y += Theme.Sc(44);
+            bSave.Location = new Point(x, y); bRun.Location = new Point(x + Theme.Sc(160), y); bStop.Location = new Point(x + Theme.Sc(330), y);
+            y += Theme.Sc(46);
+            if (lblWhy.Text.Length > 0) y = Wrap(lblWhy, x, y, w) + Theme.Sc(10); else lblWhy.Size = new Size(0, 0);
+            y = Wrap(lblStatus, x, y, w) + Theme.Sc(12);
+            y = Wrap(lblResults, x, y, w) + Theme.Sc(12);
+        }
+
+        int Wrap(Label l, int x, int y, int w)
+        {
+            l.Location = new Point(x, y);
+            Size s = TextRenderer.MeasureText(l.Text.Length == 0 ? " " : l.Text, l.Font, new Size(w, int.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+            l.Size = new Size(w, s.Height + Theme.Sc(4));
+            return l.Bottom;
+        }
+
+        // ---- what is shown about the run and the results
+
+        void Refresh2()
+        {
+            if (!open) return;
+            ProveState p = d.Prove;
+            bool running = ProveLive.Key == d.Key && host != null;
+            bool mode = p != null && p.Mode != "off";
+            bRun.Enabled = !blocked && mode && !running;
+            bStop.Enabled = running;
+            lblStatus.Text = StatusText(p, running);
+            lblResults.Text = ResultsText(p);
+            head.Text = (open ? "▾   " : "▸   ") + "Prove this drive: read or write every sector" + Chip();
+            LayoutBody();
+        }
+
+        string StatusText(ProveState p, bool running)
+        {
+            if (p == null || p.Mode == "off") return "Off.";
+            StringBuilder t = new StringBuilder();
+            ProveRun r = ProveLive.Run;
+            if (running)
+            {
+                if (r == null) t.AppendLine(ProveLive.Phase ?? "Starting...");
+                else
+                {
+                    long slice = ProvePlan.SliceBytes(r.Total > 0 ? r.Total : d.Size, p.Percent), done = r.Cursor - r.Start;
+                    t.AppendLine("Running now: " + ProvePlan.GB(done) + " of " + ProvePlan.GB(slice) + " (" + (slice > 0 ? Math.Min(100, done * 100 / slice) : 0) + "%)"
+                        + (r.WriteMBps > 0 ? ", writing " + r.WriteMBps.ToString("0", CultureInfo.InvariantCulture) + " MB/s" : "")
+                        + (r.ReadMBps > 0 ? (p.Mode == "write" ? ", reading back " : ", reading ") + r.ReadMBps.ToString("0", CultureInfo.InvariantCulture) + " MB/s" : "") + ".");
+                }
+            }
+            int runs = ProvePlan.Runs(d.Size, p.Percent);
+            t.AppendLine("Pass " + p.Pass + ": " + p.RunsDone + " of " + runs + " runs done, " + (d.Size > 0 ? Math.Min(100, p.Cursor * 100 / d.Size) : 0) + "% of the drive."
+                + (p.Cursor > 0 ? " " + (p.BadBytes / Math.Max(1, p.SectorSize)).ToString("N0", CultureInfo.InvariantCulture) + " sectors have failed so far in this pass." : ""));
+            if (!running && !string.IsNullOrEmpty(p.Next)) t.AppendLine("Next run: " + Fmt.WhenFull(Fmt.Parse(p.Next)) + ".");
+            if (p.LastRun != null)
+                t.AppendLine("Last run: " + Fmt.WhenFull(Fmt.Parse(p.LastRun)) + ", " + Fmt.Span(DateTime.MinValue, DateTime.MinValue.AddSeconds(p.LastSeconds)) + "."
+                    + (p.LastWriteMBps > 0 ? " Wrote " + p.LastWriteMBps.ToString("0", CultureInfo.InvariantCulture) + " MB/s." : "")
+                    + (p.LastReadMBps > 0 ? (p.Mode == "write" ? " Read back " : " Read ") + p.LastReadMBps.ToString("0", CultureInfo.InvariantCulture) + " MB/s." : ""));
+            if (!string.IsNullOrEmpty(p.LastSkip)) t.AppendLine("The last run did not go: " + p.LastSkip);
+            return t.ToString().TrimEnd();
+        }
+
+        string ResultsText(ProveState p)
+        {
+            if (p == null) return "";
+            StringBuilder t = new StringBuilder();
+            foreach (string s in ProvePlan.Summaries(p)) t.AppendLine(s);
+            List<ProvePass> list = p.Passes.OrderBy(x => Fmt.Parse(x.Finished)).ToList();
+            for (int i = list.Count - 1, shown = 0; i >= 0 && shown < 5; i--, shown++)
+            {
+                ProvePass prev = null;
+                for (int j = i - 1; j >= 0; j--) if (list[j].Mode == list[i].Mode) { prev = list[j]; break; }
+                t.AppendLine(ProvePlan.PassLine(list[i], prev));
+            }
+            if (p.Passes.Any(x => x.Mode == "write")) t.AppendLine(ProvePlan.WriteFooter);
+            if (p.Mode == "read" || p.Passes.Any(x => x.Mode == "read")) t.AppendLine(ProvePlan.ReadNote);
+            return t.ToString().TrimEnd();
+        }
+    }
+
     class HealthForm : Form
     {
         public bool TurnOnRequested;
-        public HealthForm(Store s, Drive d, Icon icon)
+        public HealthForm(Store s, Drive d, Icon icon, IProveHost proveHost = null, bool openProve = false)
         {
             Text = "Drive health - " + Fmt.Title(d); Icon = icon; BackColor = Theme.Bg; ForeColor = Theme.Text;
             StartPosition = FormStartPosition.CenterParent; ShowInTaskbar = false;
@@ -1975,8 +2674,32 @@ namespace DriveWatch
                 Controls.Add(on);
             }
             else Controls.Add(host);
+            Controls.Add(new ProvePanel(s, d, proveHost, openProve || s.ProveOpen));
             KeyPreview = true;
             KeyDown += delegate (object o, KeyEventArgs e) { if (e.KeyCode == Keys.Escape) Close(); };
+        }
+    }
+
+    // Asks the person to type the drive's serial number before anything is erased.
+    class ProveConfirm : Form
+    {
+        public ProveConfirm(string title, string details, string expect, Icon icon)
+        {
+            Text = title; Icon = icon; BackColor = Theme.Bg; ForeColor = Theme.Text; Font = Theme.F(13, FontStyle.Regular);
+            FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(Theme.Sc(600), Theme.Sc(330));
+            Label warn = new Label { Text = "THIS ERASES THE DRIVE", Font = Theme.F(16, FontStyle.Bold), ForeColor = Theme.Bad, BackColor = Color.Transparent, AutoSize = true, Location = new Point(Theme.Sc(22), Theme.Sc(16)) };
+            Label info = new Label { Text = details, ForeColor = Theme.Text, BackColor = Color.Transparent, Location = new Point(Theme.Sc(22), Theme.Sc(52)), Size = new Size(Theme.Sc(556), Theme.Sc(170)) };
+            string word = string.IsNullOrEmpty(expect) ? "ERASE" : expect;
+            Label ask = new Label { Text = "Type  " + word + "  to confirm:", ForeColor = Theme.Muted, BackColor = Color.Transparent, AutoSize = true, Location = new Point(Theme.Sc(22), Theme.Sc(232)) };
+            TextBox box = new TextBox { Location = new Point(Theme.Sc(22), Theme.Sc(260)), Width = Theme.Sc(300), BackColor = Theme.Card, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
+            Button ok = new Button { Text = "Erase and begin", FlatStyle = FlatStyle.Flat, BackColor = Theme.Bad, ForeColor = Color.White, Size = new Size(Theme.Sc(150), Theme.Sc(36)), Location = new Point(Theme.Sc(330), Theme.Sc(280)), Enabled = false, DialogResult = DialogResult.OK, UseVisualStyleBackColor = false };
+            Button cancel = new Button { Text = "Cancel", FlatStyle = FlatStyle.Flat, BackColor = Theme.Card, ForeColor = Color.White, Size = new Size(Theme.Sc(100), Theme.Sc(36)), Location = new Point(Theme.Sc(490), Theme.Sc(280)), DialogResult = DialogResult.Cancel, UseVisualStyleBackColor = false };
+            ok.FlatAppearance.BorderColor = Theme.Bad; cancel.FlatAppearance.BorderColor = Theme.Line;
+            box.TextChanged += delegate { ok.Enabled = string.Equals(box.Text.Trim(), word, StringComparison.OrdinalIgnoreCase); };
+            Controls.AddRange(new Control[] { warn, info, ask, box, ok, cancel });
+            CancelButton = cancel; ActiveControl = box;
         }
     }
 
@@ -2057,10 +2780,23 @@ namespace DriveWatch
 
     enum Status { Unknown, Ok, Missing, Retrying, Error }
 
-    class MainForm : Form
+    class MainForm : Form, IProveHost
     {
         const int MaxAttempts = 4;       // startup check: first look + 3 re-looks
         const int RetrySeconds = 30;
+
+        // prove runs: one at a time, on their own thread
+        class ProveJob
+        {
+            public string Key; public bool Write, Confirmed, Due;
+            public double Percent; public long Cursor, BaseBadBytes; public List<long> BaseBad;
+            public long ReallocBefore = -1, PendingBefore = -1;
+            public DateTime StartedAt;
+        }
+        bool proveBusy, quietNow;
+        volatile bool proveCancel;
+        Thread proveThread;
+        System.Windows.Forms.Timer proveTimer;
 
         Store store;
         Dictionary<string, Drive> live = new Dictionary<string, Drive>();
@@ -2186,6 +2922,10 @@ namespace DriveWatch
                 else if (store.Rules.CheckHours < 24 && DateTime.Now - Fmt.Parse(td.CheckedAt) >= TimeSpan.FromHours(store.Rules.CheckHours)) StartCheck("Auto");
             };
             dailyTimer.Start();
+            // once a minute: is a prove run due? (never in demo or screenshot runs)
+            proveTimer = new System.Windows.Forms.Timer { Interval = 60 * 1000 };
+            proveTimer.Tick += delegate { ProveTick(); };
+            if (!Program.Demo && snapPath == null) proveTimer.Start();
 
             taskExists = !test && Startup.Exists();
             SyncAuto();
@@ -2301,6 +3041,8 @@ namespace DriveWatch
         void ExitApp()
         {
             exiting = true; tray.Visible = false; tray.Dispose();
+            proveCancel = true;   // a prove run in progress stops at its next step; the next run picks up from there
+            if (proveThread != null && proveThread.IsAlive) proveThread.Join(8000);
             Application.Exit();
         }
 
@@ -2381,7 +3123,7 @@ namespace DriveWatch
         void ShowHealth(Drive d)
         {
             bool again;
-            using (HealthForm hf = new HealthForm(store, d, formIcon)) { hf.ShowDialog(this); again = hf.TurnOnRequested; }
+            using (HealthForm hf = new HealthForm(store, d, formIcon, this)) { hf.ShowDialog(this); again = hf.TurnOnRequested; }
             if (again) EnableAdmin();
         }
         void FixAutoPath()   // if the exe was moved, repoint the startup entry
@@ -2461,8 +3203,10 @@ namespace DriveWatch
         void AddHealth(Drive k, string note, bool bad, DateTime now)
         {
             Incident i = Log.Make("health", k, kind, now);
+            // while a prove is going, the drive's own counters climb because of it: still written down, but no pop-up or sound
+            if (quietNow) note += " (during " + (k.Prove != null && k.Prove.Mode == "write" ? "Write-Prove" : "Read-Prove") + ")";
             i.End = i.Start; i.EndKind = bad ? "bad" : "info"; i.Note = note;
-            store.Incidents.Add(i); healthNew.Add(i);
+            store.Incidents.Add(i); if (!quietNow) healthNew.Add(i);
             AddEvent(bad ? "bad" : "warn", "Health: " + Fmt.Title(k) + " - " + note);
         }
 
@@ -2475,6 +3219,13 @@ namespace DriveWatch
         }
 
         void ApplyHealth(Drive k, Smart cur, DateTime now)
+        {
+            quietNow = k.Prove != null && k.Prove.Quiet(now);
+            try { ApplyHealth2(k, cur, now); }
+            finally { quietNow = false; }
+        }
+
+        void ApplyHealth2(Drive k, Smart cur, DateTime now)
         {
             if (cur == null || !cur.Ok) return;
             Smart prev = k.Smart;
@@ -2529,6 +3280,32 @@ namespace DriveWatch
             if (cur.Life >= 0 && cur.Life <= 10 && (prev == null || prev.Life < 0 || prev.Life > 10))
                 AddHealth(k, "SSD life left is down to " + cur.Life + "%.", true, now);
             k.Smart = cur;
+            // a pass that just finished gets the drive's own counters as they stand after it
+            if (k.Prove != null && kind == "Prove")
+                foreach (ProvePass pp in k.Prove.Passes.Where(x => x.Settle)) { pp.ReallocAfter = cur.Reallocated; pp.PendingAfter = cur.Pending; pp.Settle = false; }
+        }
+
+        // A drive that was in a USB dock and is now plugged in directly looks like a brand-new drive to Windows (new model
+        // name, new serial number). If the dock had told us what was inside it (1.2), carry the old record over: its name,
+        // its notes and its whole health history.
+        Drive AdoptFromDock(Drive d, DateTime now)
+        {
+            Func<string, string> clean = x => new string((x ?? "").Where(char.IsLetterOrDigit).ToArray()).ToUpperInvariant();
+            string ser = clean(d.Serial), model = clean(d.Model);
+            if (ser.Length < 4 || model.Length < 4) return null;
+            Drive old = store.Drives.Values.FirstOrDefault(o => o.Key != d.Key && !live.ContainsKey(o.Key) && clean(o.InnerSerial) == ser
+                && clean(o.InnerModel).Length >= 4 && (clean(o.InnerModel).Contains(model) || model.Contains(clean(o.InnerModel))));
+            if (old == null) return null;
+            string oldKey = old.Key;
+            store.Drives.Remove(oldKey);
+            old.Key = d.Key; store.Drives[d.Key] = old;
+            foreach (Incident i in store.Incidents.Where(i => i.Key == oldKey)) i.Key = d.Key;
+            foreach (Day dy in store.Days.Values)
+                for (int n = 0; n < dy.Present.Count; n++) if (dy.Present[n] == oldKey) dy.Present[n] = d.Key;
+            foreach (Day dy in store.Days.Values)
+                for (int n = 0; n < dy.Dipped.Count; n++) if (dy.Dipped[n] == oldKey) dy.Dipped[n] = d.Key;
+            AddEvent("info", Fmt.Title(old) + " is no longer in its dock: it is now connected directly. Its name and history carry over.");
+            return old;
         }
 
         void ScanDone(List<Drive> disks, string err)
@@ -2558,7 +3335,7 @@ namespace DriveWatch
             foreach (Drive d in live.Values.ToList())
             {
                 Drive k;
-                if (!store.Drives.TryGetValue(d.Key, out k))
+                if (!store.Drives.TryGetValue(d.Key, out k) && (k = AdoptFromDock(d, now)) == null)
                 {
                     d.FirstSeen = today; d.LastSeen = Fmt.Iso(now);
                     Smart firstRead = d.Smart; d.Smart = null;
@@ -2628,7 +3405,7 @@ namespace DriveWatch
 
             string label = Fmt.KindLabel(kind);
             // the extra in-between checks only add to the activity list when something changed
-            if (kind != "Snap" && !(kind == "Auto" && newlyGone.Count == 0 && backAgain.Count == 0))
+            if (kind != "Snap" && !((kind == "Auto" || kind == "Prove") && newlyGone.Count == 0 && backAgain.Count == 0))
             {
                 List<string> parts = new List<string>();
                 if (newlyGone.Count > 0) parts.Add("Newly missing: " + string.Join(", ", newlyGone.Select(m => Fmt.Name(m)).ToArray()));
@@ -2671,6 +3448,266 @@ namespace DriveWatch
             }
             EndCheck();
         }
+
+        // ---- prove runs (read or write every sector of a drive, a slice at a time)
+
+        static string SystemDriveLetter() { return Environment.GetEnvironmentVariable("SystemDrive") ?? "C:"; }
+
+        void ProveTick()
+        {
+            if (proveBusy || checking || exiting || !Program.IsAdmin) return;
+            DateTime now = DateTime.Now;
+            foreach (Drive k in store.Drives.Values.ToList())
+            {
+                ProveState p = k.Prove;
+                if (p == null || p.Mode == "off" || string.IsNullOrEmpty(p.Next) || Fmt.Parse(p.Next) > now) continue;
+                if (!live.ContainsKey(k.Key)) continue;   // not connected right now: the run waits
+                StartProve(k, true);
+                return;
+            }
+        }
+
+        void StartProve(Drive k, bool due)
+        {
+            ProveState p = k.Prove;
+            ProveJob job = new ProveJob
+            {
+                Key = k.Key, Write = p.Mode == "write", Confirmed = p.Confirmed, Due = due, Percent = p.Percent, Cursor = p.Cursor,
+                BaseBad = new List<long>(p.Bad), BaseBadBytes = p.BadBytes, StartedAt = DateTime.Now,
+                ReallocBefore = k.Smart != null ? k.Smart.Reallocated : -1, PendingBefore = k.Smart != null ? k.Smart.Pending : -1
+            };
+            proveBusy = true; proveCancel = false;
+            ProveLive.Key = k.Key; ProveLive.Run = null; ProveLive.Phase = "Checking the drive first...";
+            proveThread = new Thread(delegate () { ProveWork(job); });
+            proveThread.IsBackground = true; proveThread.Priority = ThreadPriority.BelowNormal;
+            proveThread.Start();
+            UpdateUi();
+        }
+
+        // On its own thread. Looks the drive up fresh, runs the checks that decide whether it may be touched, then does one slice.
+        void ProveWork(ProveJob job)
+        {
+            string skip = null; ProveRun run = null; RawDisk dev = null;
+            try
+            {
+                DiskInfo info = Scanner.Probe(job.Key);
+                skip = ProveGuard.Check(job.Write, job.Confirmed, false, info, SystemDriveLetter());
+                if (skip == null)
+                {
+                    string err;
+                    dev = RawDisk.Open(info.D.Index, job.Write, out err);
+                    if (dev == null) skip = err;
+                }
+                if (skip == null)
+                {
+                    long start = job.Cursor < dev.Size ? job.Cursor : 0;   // a cursor past the end can only mean a different size: start the pass over
+                    if (start != job.Cursor) { job.BaseBad = new List<long>(); job.BaseBadBytes = 0; }
+                    run = new ProveRun { Write = job.Write, Start = start, Cursor = start, Total = dev.Size, SectorSize = dev.SectorSize };
+                    ProveLive.Run = run; ProveLive.Phase = null;
+                    Prover.Run(dev, run, ProvePlan.SliceBytes(dev.Size, job.Percent), () => proveCancel,
+                        snap => { try { BeginInvoke(new Action(delegate { ProveProgress(job, snap); })); } catch { } }, 60);
+                }
+            }
+            catch (Exception ex)
+            {
+                skip = "Something unexpected went wrong: " + ex.Message;
+                Persist.Log("Prove run failed: " + ex);
+            }
+            finally { if (dev != null) dev.Dispose(); }
+            try { BeginInvoke(new Action(delegate { ProveFinished(job, run, skip); })); } catch { }
+        }
+
+        // Where the pass has got to, from a run in progress (every minute) or one that just ended.
+        void ProveProgress(ProveJob job, ProveRun r)
+        {
+            Drive k;
+            if (!store.Drives.TryGetValue(job.Key, out k) || k.Prove == null) return;
+            ProveState p = k.Prove;
+            p.Cursor = r.Cursor; p.Bad = ProvePlan.MergeBad(job.BaseBad, r.Bad); p.BadBytes = job.BaseBadBytes + r.BadBytes; p.SectorSize = r.SectorSize;
+            if (p.PassStarted == null && r.Cursor > r.Start) { p.PassStarted = Fmt.Iso(job.StartedAt); p.ReallocAtStart = job.ReallocBefore; p.PendingAtStart = job.PendingBefore; }
+            if (r.Stopped == null) Persist.Save(store);
+        }
+
+        void ProveFinished(ProveJob job, ProveRun run, string skip)
+        {
+            proveBusy = false; ProveLive.Run = null; ProveLive.Key = null; ProveLive.Phase = null;
+            Drive k;
+            if (!store.Drives.TryGetValue(job.Key, out k) || k.Prove == null) { UpdateUi(); return; }
+            ProveState p = k.Prove; DateTime now = DateTime.Now; string name = Fmt.Title(k);
+            bool progressed = run != null && run.Cursor > run.Start;
+            string why = skip;
+            if (run != null)
+            {
+                if (run.Stopped == null && skip != null) run.Stopped = skip;
+                if (run.Stopped != null && run.Stopped != "Stopped.") why = run.Stopped;
+                ProveProgress(job, run);
+            }
+            if (progressed)
+            {
+                p.RunsDone++; p.LastRun = Fmt.Iso(now); p.LastSeconds = run.Seconds; p.LastWriteMBps = run.WriteMBps; p.LastReadMBps = run.ReadMBps;
+                AddEvent("info", "Prove: " + name + ": " + ProvePlan.GB(run.Cursor - run.Start) + " " + (run.Write ? "written and read back" : "read") + " in " + Fmt.Span(DateTime.MinValue, DateTime.MinValue.AddSeconds(run.Seconds))
+                    + "; " + run.BadSectors.ToString("N0", CultureInfo.InvariantCulture) + " sectors failed (pass " + p.Pass + ", run " + p.RunsDone + ").");
+            }
+            p.LastSkip = why; p.LastSkipAt = why != null ? Fmt.Iso(now) : null;
+            if (why != null) AddEvent("warn", "Prove: " + name + ": " + why + (progressed ? "" : " Nothing was done this time."));
+            // the schedule moves on whether or not the run happened, so a drive that is not ready is asked again at the next slot, not every minute
+            if (job.Due && !string.IsNullOrEmpty(p.Next)) p.Next = Fmt.Iso(ProvePlan.After(Fmt.Parse(p.Next), p.EveryDays, now));
+            if (run != null && run.Stopped == null && run.Cursor >= run.Total) FinishPass(k, p, now);
+            Persist.Save(store);
+            UpdateUi();
+            if (progressed) QueueProveCheck();
+        }
+
+        void FinishPass(Drive k, ProveState p, DateTime now)
+        {
+            ProvePass pp = new ProvePass
+            {
+                Number = p.Pass, Mode = p.Mode, Started = p.PassStarted ?? Fmt.Iso(now), Finished = Fmt.Iso(now), Runs = p.RunsDone,
+                Bad = p.BadBytes / Math.Max(1, p.SectorSize), SectorSize = p.SectorSize,
+                ReallocBefore = p.ReallocAtStart, PendingBefore = p.PendingAtStart,
+                ReallocAfter = k.Smart != null ? k.Smart.Reallocated : -1, PendingAfter = k.Smart != null ? k.Smart.Pending : -1,
+                Settle = true   // the next health check replaces these two with the counters as they stand after the pass
+            };
+            ProvePass prev = p.Passes.LastOrDefault(x => x.Mode == pp.Mode);
+            p.Passes.Add(pp);
+            if (p.Passes.Count > 200) p.Passes.RemoveAt(0);
+            Incident i = Log.Make("health", k, "Prove", now);
+            i.End = i.Start; i.EndKind = "info"; i.Note = ProvePlan.PassLine(pp, prev);
+            store.Incidents.Add(i);
+            AddEvent("info", "Prove: " + Fmt.Title(k) + ": pass " + pp.Number + " finished. " + pp.Bad.ToString("N0", CultureInfo.InvariantCulture) + " sectors failed.");
+            ResetPass(p);
+            p.Pass = pp.Number + 1;   // (the count of finished passes is capped, the pass number is not)
+        }
+
+        static void ResetPass(ProveState p)
+        {
+            p.Cursor = 0; p.RunsDone = 0; p.PassStarted = null; p.Bad = new List<long>(); p.BadBytes = 0; p.ReallocAtStart = -1; p.PendingAtStart = -1;
+            p.Pass = p.Passes.Count(x => x.Mode == p.Mode) + 1;
+        }
+
+        // A while after a run, take a normal health reading so the drive's own counters (and the pass record) show what the run did.
+        void QueueProveCheck()
+        {
+            int tries = 0;
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer { Interval = 20000 };
+            t.Tick += delegate
+            {
+                if (checking && ++tries < 12) return;
+                t.Stop(); t.Dispose();
+                if (!checking && !exiting) StartCheck("Prove");
+            };
+            t.Start();
+        }
+
+        public string ProveSave(Drive d0, string mode, double percent, int days, string at)
+        {
+            Drive k;
+            if (!store.Drives.TryGetValue(d0.Key, out k)) return "The app does not know this drive any more.";
+            if (proveBusy && ProveLive.Key == k.Key) return "A run is going right now. Press Stop first.";
+            ProveState p = k.Prove; DateTime now = DateTime.Now; string name = Fmt.Title(k);
+            if (mode == "off")
+            {
+                if (p != null && p.Mode != "off")
+                {
+                    p.Mode = "off"; p.Confirmed = false; p.Next = null; ResetPass(p);
+                    AddEvent("info", "Prove turned off for " + name + ".");
+                    Persist.Save(store); UpdateUi();
+                }
+                return null;
+            }
+            if (!Program.IsAdmin) return "This needs administrator rights. Press \"Turn on health details\" first.";
+            if (p == null) p = new ProveState();
+            bool changed = p.Mode != mode, confirmed = p.Confirmed;
+            if (changed)
+            {
+                DiskInfo info = Scanner.Probe(k.Key);
+                string why = ProveGuard.Check(mode == "write", true, true, info, SystemDriveLetter());
+                if (why != null) return why;
+                confirmed = false;
+                if (mode == "write") { string r = ConfirmWipe(k, info, percent); if (r != null) return r; confirmed = true; }
+            }
+            k.Prove = p;
+            string oldAt = p.At; int oldDays = p.EveryDays;
+            p.Percent = percent; p.EveryDays = Math.Max(1, Math.Min(90, days)); p.At = at; p.Confirmed = confirmed;
+            if (changed) { p.Mode = mode; ResetPass(p); }
+            if (changed || oldAt != at || oldDays != p.EveryDays || string.IsNullOrEmpty(p.Next)) p.Next = Fmt.Iso(ProvePlan.FirstRun(now, at));
+            AddEvent("info", (mode == "write" ? "Write-Prove" : "Read-Prove") + " turned on for " + name + ": " + ProvePlan.Describe(k.Size, percent) + ", every " + p.EveryDays + (p.EveryDays == 1 ? " day" : " days") + " at " + at + ".");
+            Persist.Save(store); UpdateUi();
+            return null;
+        }
+
+        // The person has to type the drive's serial number. Then the partitions are removed (Windows will not let a program write
+        // over a drive that has a mounted volume). Returns "" if cancelled, null if the drive is now blank and ready, or the reason it stopped.
+        string ConfirmWipe(Drive k, DiskInfo info, double percent)
+        {
+            long used = 0;
+            try
+            {
+                foreach (string l in (k.Letters ?? "").Split(' '))
+                {
+                    if (l.Length < 2) continue;
+                    DriveInfo di = new DriveInfo(l.Substring(0, 1));
+                    if (di.IsReady) used += di.TotalSize - di.AvailableFreeSpace;
+                }
+            }
+            catch { }
+            string ser = new string((k.Serial ?? "").Where(char.IsLetterOrDigit).ToArray());
+            string expect = ser.Length > 8 ? ser.Substring(ser.Length - 8) : ser;
+            if (percent <= 0) percent = ProvePlan.DefaultPercent(k.Size);
+            string details = "Drive: " + Fmt.Name(k) + "\r\nModel: " + Fmt.RealModel(k) + (ser.Length > 0 ? ", serial " + ser : "") + "\r\n\r\n"
+                + (info.Partitions > 0 || !string.IsNullOrWhiteSpace(k.Letters) ? "Everything on it will be erased right now" + (used > 0 ? " (about " + Fmt.Size(used) + " of files)" : "") + ", and the partition table removed. " : "")
+                + "After that, every sector is written with zeros and read back, " + ProvePlan.Describe(k.Size, percent) + ".\r\n\r\nThere is no undo.";
+            using (ProveConfirm f = new ProveConfirm("Erase this drive?", details, expect, formIcon))
+                if (f.ShowDialog(this) != DialogResult.OK) return "";
+            if (info.Partitions > 0 || !string.IsNullOrWhiteSpace(k.Letters))
+            {
+                Cursor.Current = Cursors.WaitCursor;
+                string err = CleanDisk(info);
+                Cursor.Current = Cursors.Default;
+                if (err != null) return err;
+                DiskInfo after = Scanner.Probe(k.Key);
+                if (after.Matches != 1 || after.Partitions > 0) return "Windows still shows a partition on the drive after the erase, so nothing more was done.";
+            }
+            return null;
+        }
+
+        // Windows' own disk tool does the removing: it knows how to lock and dismount the volumes first.
+        static string CleanDisk(DiskInfo info)
+        {
+            string idx = info.D.Index;
+            if (string.IsNullOrEmpty(idx) || !idx.All(char.IsDigit)) return "Windows gave an odd disk number, so nothing was erased.";
+            string tmp = Path.Combine(Path.GetTempPath(), "dw365-" + Guid.NewGuid().ToString("N") + ".txt");
+            try
+            {
+                File.WriteAllText(tmp, "select disk " + idx + "\r\ndetail disk\r\n");
+                string o1; Startup.Run("diskpart.exe", "/s \"" + tmp + "\"", out o1);
+                string token = (info.D.Model ?? "").Split(' ').OrderByDescending(x => x.Length).FirstOrDefault() ?? "";
+                if (token.Length < 4 || (o1 ?? "").IndexOf(token, StringComparison.OrdinalIgnoreCase) < 0)
+                    return "Windows' disk tool showed a different drive at that number, so nothing was erased.";
+                File.WriteAllText(tmp, "select disk " + idx + "\r\nclean\r\n");
+                string o2; Startup.Run("diskpart.exe", "/s \"" + tmp + "\"", out o2);
+                return null;
+            }
+            catch (Exception ex) { return "Could not run Windows' disk tool: " + ex.Message; }
+            finally { try { File.Delete(tmp); } catch { } }
+        }
+
+        public string ProveRunNow(Drive d0)
+        {
+            Drive k;
+            if (!store.Drives.TryGetValue(d0.Key, out k)) return "The app does not know this drive any more.";
+            if (!Program.IsAdmin) return "This needs administrator rights. Press \"Turn on health details\" first.";
+            ProveState p = k.Prove;
+            if (p == null || p.Mode == "off") return "Save a mode first.";
+            if (proveBusy) return "A run is going right now.";
+            if (checking) return "A drive check is going right now. Try again in a minute.";
+            if (!live.ContainsKey(k.Key)) return "The app has not seen this drive in a check yet. Press \"Check now\" first.";
+            bool due = !string.IsNullOrEmpty(p.Next) && Fmt.Parse(p.Next) <= DateTime.Now;
+            StartProve(k, due);
+            return null;
+        }
+
+        public void ProveStop() { proveCancel = true; }
 
         void ShowRules()
         {
@@ -2856,7 +3893,7 @@ namespace DriveWatch
                     Drive pick = null;
                     if (!string.IsNullOrEmpty(Program.SnapDrive)) pick = store.Drives.Values.FirstOrDefault(x => (x.Letters ?? "").Contains(Program.SnapDrive));
                     if (pick == null) pick = store.Drives.Values.OrderBy(x => string.IsNullOrEmpty(x.Letters) ? "~" : x.Letters).FirstOrDefault(x => x.Smart != null && x.Smart.Ok) ?? store.Drives.Values.First();
-                    other = new HealthForm(store, pick, formIcon); outPath = Program.HealthSnap;
+                    other = new HealthForm(store, pick, formIcon, null, Program.SnapProveOpen); outPath = Program.HealthSnap;
                 }
                 if (other != null) { other.Show(); Application.DoEvents(); target = other; }
                 using (Bitmap b = new Bitmap(target.Width, target.Height))
@@ -2873,7 +3910,8 @@ namespace DriveWatch
 
     static class Program
     {
-        public const string Version = "1.2.0";
+        public const string Version = "1.3.0";
+        public static bool SnapProveOpen;               // --snap-prove: the health picture with the "Prove this drive" section open
         public const string HomePage = "https://github.com/imkevinc/drive-watch-365";
         public static bool Demo;                        // --demo: made-up drives, nothing is saved
         public static string RulesSnap;                 // --snap-rules: picture of the Settings window
@@ -2895,6 +3933,7 @@ namespace DriveWatch
                 else if (args[i] == "--snap-history" && i + 1 < args.Length) HistorySnap = args[++i];
                 else if (args[i] == "--snap-health" && i + 1 < args.Length) HealthSnap = args[++i];
                 else if (args[i] == "--snap-drive" && i + 1 < args.Length) SnapDrive = args[++i];
+                else if (args[i] == "--snap-prove" && i + 1 < args.Length) { HealthSnap = args[++i]; SnapProveOpen = true; }
                 else if (args[i] == "--demo") Demo = true;
                 else if (args[i] == "--snap-rules" && i + 1 < args.Length) RulesSnap = args[++i];
                 else if (args[i] == "--setup-admin" && i + 1 < args.Length) setup = args[++i];

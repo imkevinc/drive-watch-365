@@ -95,9 +95,38 @@ questions are sent (identify, and read the health data); nothing is ever written
 Some bridges still refuse. Then you get Windows' basic counters (temperature, hours, uncorrected read
 errors), or nothing, and the app says which.
 
+### Proving a drive: read or write every sector
+
+A drive only reports a bad sector when something happens to touch it. To find out how a drive really
+stands, Drive Watch 365 can go over **every sector**, a slice at a time, and keep count. It lives in a
+group called **Prove this drive** at the bottom of each drive's Health window. It is closed until you open
+it, and stays the way you left it.
+
+![Prove this drive](docs/screenshots/prove.png)
+
+- **Read-Prove** reads every sector and counts the ones that cannot be read. It changes nothing on the drive.
+  Counts can move up or down between read-only passes (a sector that would not read once sometimes reads
+  the next time), so a small change is normal.
+- **Write-Prove** **erases the drive**, writes zeros to every sector, reads them back and counts the
+  sectors that fail. Writing makes a drive deal with a sector it has been unable to read (repair it, or
+  swap it for a spare), so it finds more than reading does, and the drive's own reallocated and pending
+  counters, shown before and after, say what the drive did. You are asked to type the serial number before
+  anything is erased.
+- **A slice per run.** Say what percent of the drive each run should do (it suggests about 300 GB and shows
+  the plan, for example "14 runs: 13 × 300 GB + 1 × 100 GB"), and how often: every N days at a time of day.
+  Each run carries on where the last stopped. If the PC was off at the time, it catches up once.
+- **It reports, and does not advise.** Each finished pass is listed with its dates, the sectors that failed,
+  and the change since the pass before, with a line such as "Full write completed 3 times over 41 days."
+- **Where it will not run:** on a drive in a USB dock, enclosure or stick (plug it straight into the PC:
+  some docks hide problems or add their own), on the drive Windows starts from, or on a Write-Prove drive that
+  has had a partition or drive letter put on it since it was erased. Every run looks the drive up again
+  first and checks it is still the same one. Needs administrator rights, like the health data.
+- **Alerts stay quiet** for a drive that is being proved, because its own counters rise as a result. The
+  rises are still written to the problem history, labelled "during Write-Prove".
+
 ## Install
 
-1. Download `DriveWatch365-1.2.0.zip` from the [Releases](../../releases) page and unzip it anywhere.
+1. Download `DriveWatch365-1.3.0.zip` from the [Releases](../../releases) page and unzip it anywhere.
 2. Run `DriveWatch365.exe`. Tick **Start with Windows** if you want it at every login.
 3. Optional: **Turn on health details** (see above).
 
@@ -120,7 +149,10 @@ No installs needed. It uses the C# compiler that ships with Windows.
 build.cmd
 ```
 
-The result is `dist\DriveWatch365.exe`. `tests\rules.ps1` checks the alert and cool-down rules. The whole program is one file, `DriveWatch.cs`, written for the
+The result is `dist\DriveWatch365.exe`. `tests\rules.ps1` checks the alert and cool-down rules, `tests\prove.ps1`
+checks Read-Prove and Write-Prove against pretend drives (bad sectors, a dying drive, write protection, the
+schedule and the safety checks), and `tests\prove-vhd.ps1` (run as administrator) checks the real disk code
+against a throwaway virtual disk it makes and removes. The whole program is one file, `DriveWatch.cs`, written for the
 C# 5 compiler that Windows includes.
 
 ## Command line
@@ -131,7 +163,7 @@ C# 5 compiler that Windows includes.
 | `--demo` | Run on made-up demo drives; nothing is read or saved |
 | `--scan out.txt` | Write the list of drives it sees to a file |
 | `--health out.txt` | Write everything it can read about drive health (run as administrator). Handy for bug reports |
-| `--snap out.png` | Render the main window to a picture (with `--snap-history` / `--snap-health` / `--snap-drive` / `--snap-rules` for the other windows) |
+| `--snap out.png` | Render the main window to a picture (with `--snap-history` / `--snap-health` / `--snap-prove` / `--snap-drive` / `--snap-rules` for the other windows) |
 
 Set the environment variable `DRIVEWATCH_DATA` to a folder to keep the history somewhere other than
 `%APPDATA%\DriveWatch365`.
@@ -145,7 +177,11 @@ Set the environment variable `DRIVEWATCH_DATA` to a folder to keep the history s
   the common way and match what other tools show on the drives it was tested with, but some
   manufacturers pack extra information into those numbers.
 - It watches your drives; it is not a backup. A "Health: OK" drive can still fail tomorrow.
-- It doesn't repair anything or touch your data. It only reads.
+- It doesn't repair anything or touch your data. It only reads. The one exception is Write-Prove, which
+  you turn on yourself per drive, which erases the drive, and which asks for its serial number first.
+- Read-Prove and Write-Prove have been tested against pretend drives and a virtual disk, not yet on
+  many real ones. A drive that is already failing may get worse under a full pass; copy off anything
+  that matters before using either one.
 
 ## Contributing
 
