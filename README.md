@@ -61,6 +61,8 @@ down** on their own when nothing new shows up:
 - Yellow drops to **green** after 60 quiet days. A steady non-zero count is then just noted.
 - A smaller rise goes straight to yellow. Cable (CRC) errors never go red. Pending sectors above zero
   stay yellow until they too have been quiet for 60 days.
+- Some totals are never shown as green however long they hold steady: 100 or more reallocated sectors,
+  or pending sectors at or above the red threshold (8).
 - Red regardless of the clock: Windows' own failure prediction, an attribute at its failure limit, SSD
   life left 10% or less.
 - Every rise is written to the problem history with the drive's name, and stays there.
@@ -82,12 +84,20 @@ and no further prompts. Unticking **Start with Windows** removes that task again
 delete it yourself in Task Scheduler, or from an administrator command prompt:
 `schtasks /delete /tn DriveWatch365 /f`.
 
-USB enclosures vary: some pass the full SMART table through, some only give Windows' basic counters
-(temperature, hours, uncorrected read errors), and some give nothing. The app says which.
+### Drives in USB docks and enclosures
+
+Windows itself only gives a few counters for a USB drive. Drive Watch 365 asks the drive directly
+through the bridge (SAT, "SCSI/ATA Translation", the same road CrystalDiskInfo and smartmontools take),
+which usually gets the **full SMART table** and the **real model and serial of the drive inside**, so a
+dock that calls everything "SSK Disk0" stops hiding what is in it. Nothing extra to install. Only read
+questions are sent (identify, and read the health data); nothing is ever written to the drive.
+
+Some bridges still refuse. Then you get Windows' basic counters (temperature, hours, uncorrected read
+errors), or nothing, and the app says which.
 
 ## Install
 
-1. Download `DriveWatch365-1.1.0.zip` from the [Releases](../../releases) page and unzip it anywhere.
+1. Download `DriveWatch365-1.2.0.zip` from the [Releases](../../releases) page and unzip it anywhere.
 2. Run `DriveWatch365.exe`. Tick **Start with Windows** if you want it at every login.
 3. Optional: **Turn on health details** (see above).
 

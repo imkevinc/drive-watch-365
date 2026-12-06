@@ -23,7 +23,7 @@ function New-Drive($counts, $history = 120) {
         $d.Trend.Add($r)
     }
     $last = $d.Trend[$d.Trend.Count - 1]
-    $s.Reallocated = $last.Realloc; $s.Pending = $last.Pending; $s.Uncorrectable = $last.Uncorr; $s.Crc = $last.Crc
+    $s.Reallocated = $last.Realloc; $s.Pending = $last.Pending; $s.Uncorrectable = $last.Uncorr; $s.Crc = $last.Crc; $s.WinErrors = $last.WinErr
     $d.Smart = $s
     return $d
 }
@@ -48,6 +48,11 @@ Check "steady 8 for the whole history" (New-Drive @{ Realloc = { param($i) 8 } }
 Check "100 cable errors yesterday (never red)" (New-Drive @{ Crc = (Jump 1 100) }) 2
 Check "one pending sector, unchanged for 90 days" (New-Drive @{ Pending = { param($i) 1 } } 90) 1
 Check "one pending sector, first seen 10 days ago" (New-Drive @{ Pending = { param($i) 1 } } 10) 2
+
+Check "16 of Windows' read errors yesterday" (New-Drive @{ WinErr = (Jump 1 16) }) 3
+Check "1408 reallocated sectors, steady the whole time (never green)" (New-Drive @{ Realloc = { param($i) 1408 } }) 2
+Check "184 pending sectors, steady the whole time (never green)" (New-Drive @{ Pending = { param($i) 184 } }) 2
+Check "99 reallocated sectors, steady the whole time" (New-Drive @{ Realloc = { param($i) 99 } }) 1
 
 $quick = New-Obj 'Rules'; $quick.RedHoldDays = 2
 Check "16 errors 2 days ago, red set to hold only 2 days" (New-Drive @{ Uncorr = (Jump 2 16) }) 2 $quick

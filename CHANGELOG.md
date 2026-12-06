@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0
+
+- **Full health data from drives in USB docks and enclosures.** The drive is asked directly through the
+  bridge (SAT), read-only, with nothing extra to install: reallocated, pending and uncorrectable sectors,
+  the whole attribute table, and the real model and serial of the drive inside the dock.
+- Windows' own count of uncorrected read errors is kept as its own series, with the history it already had.
+- A dock that misses one check keeps showing the last full reading.
+- Large totals (100+ reallocated, or pending at or above the red threshold) are never shown as green.
+
 ## 1.1.0
 
 - **A chart for each bad-sector and error count**: a bar on each day new ones appeared, marks for every

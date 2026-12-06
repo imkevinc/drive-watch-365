@@ -28,10 +28,11 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 [assembly: AssemblyTitle("Drive Watch 365")]
 [assembly: AssemblyProduct("Drive Watch 365")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
 
 namespace DriveWatch
 {
@@ -43,6 +44,7 @@ namespace DriveWatch
         public string Nickname, Note;   // set by the person; the scan never touches these
         public Smart Smart;             // the last good health reading (needs admin rights to read)
         public string SmartWhy;         // why there is no fresh reading right now
+        public string InnerModel, InnerSerial;   // the real drive inside a USB dock, when the drive could be asked
         public List<Reading> Trend = new List<Reading>();   // one reading per day, last 180 days
         [ScriptIgnore] public string Pnp, Index;             // plumbing from the scan, not saved
         public long Size;
@@ -57,7 +59,9 @@ namespace DriveWatch
         public string ReadAt, Source;                 // Source: "smart" (full table) or "windows" (basic counters)
         public int Temp = -1, Life = -1;              // Life = percent of SSD life left
         public long PowerOnHours = -1, PowerCycles = -1, Reallocated = -1, Pending = -1, Uncorrectable = -1, Crc = -1;
+        public long WinErrors = -1;                   // Windows' own count of uncorrected read errors (USB drives)
         public List<Attr> Attrs = new List<Attr>();
+        public Smart Copy() { return (Smart)MemberwiseClone(); }
     }
 
     public class Reading
@@ -65,6 +69,7 @@ namespace DriveWatch
         public string Date;
         public int Temp, Life;
         public long Poh, Realloc, Pending, Uncorr, Crc;
+        public long WinErr = -1;
         public string At;            // time of the latest check that day
         public string Since, Found;  // if a count went up that day: last seen lower at Since, first seen higher at Found
     }
@@ -143,6 +148,7 @@ namespace DriveWatch
                         if (s.LastMissing == null) s.LastMissing = new List<string>();
                         if (s.Incidents == null) s.Incidents = new List<Incident>();
                         if (s.Rules == null) s.Rules = new Rules();
+                        MoveWindowsCounts(s);
                         FillTimes(s);
                         foreach (Day d in s.Days.Values)
                         {
@@ -160,6 +166,18 @@ namespace DriveWatch
             return new Store();
         }
 
+        // Before 1.2, Windows' error count for a USB drive was filed under "uncorrectable". It is a different
+        // number from the drive's own uncorrectable sectors, so move that history to its own column.
+        static void MoveWindowsCounts(Store s)
+        {
+            foreach (Drive d in s.Drives.Values)
+            {
+                if (d.Smart == null || d.Smart.Source != "windows" || d.Smart.WinErrors >= 0 || d.Trend == null || d.Trend.Any(r => r.WinErr >= 0)) continue;
+                foreach (Reading r in d.Trend) { r.WinErr = r.Uncorr; r.Uncorr = -1; }
+                d.Smart.WinErrors = d.Smart.Uncorrectable; d.Smart.Uncorrectable = -1;
+            }
+        }
+
         // Readings saved by version 1.0 have no times. Recover them from the day records and, for the day a
         // count went up, from the health record written at that moment.
         static void FillTimes(Store s)
@@ -174,7 +192,7 @@ namespace DriveWatch
                     if (s.Days.TryGetValue(r.Date, out day)) r.At = day.CheckedAt;
                     if (i == 0) continue;
                     Reading p = d.Trend[i - 1];
-                    if (r.Realloc <= p.Realloc && r.Pending <= p.Pending && r.Uncorr <= p.Uncorr && r.Crc <= p.Crc) continue;
+                    if (r.Realloc <= p.Realloc && r.Pending <= p.Pending && r.Uncorr <= p.Uncorr && r.Crc <= p.Crc && r.WinErr <= p.WinErr) continue;
                     Incident n = s.Incidents.Where(x => x.Key == d.Key && x.Type == "health" && x.Start != null && x.Start.StartsWith(r.Date))
                         .OrderBy(x => x.Start).FirstOrDefault();
                     r.Found = n != null ? n.Start : r.At;
@@ -305,6 +323,91 @@ namespace DriveWatch
         }
     }
 
+    // ------------------------------------------------------------------ asking a drive directly, through a USB dock
+
+    // Windows will not read the health table through a USB bridge, but most bridges pass an ATA command
+    // wrapped in a SCSI one ("SAT", SCSI/ATA Translation): the road CrystalDiskInfo and smartmontools take.
+    // Only read questions are ever asked: IDENTIFY DEVICE, SMART READ DATA and SMART READ THRESHOLDS.
+    // Nothing in here can write to a drive. Needs administrator rights.
+    static class Sat
+    {
+        const uint GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, SHARE_READ_WRITE = 3, OPEN_EXISTING = 3;
+        const uint IOCTL_SCSI_PASS_THROUGH = 0x0004D004;
+        const int SectorSize = 512, SenseSize = 32;
+        const byte CmdIdentify = 0xEC, CmdSmart = 0xB0, SmartReadData = 0xD0, SmartReadThresholds = 0xD1;
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(SafeFileHandle h, uint code, IntPtr input, int inputSize, IntPtr output, int outputSize, out int returned, IntPtr overlapped);
+
+        public class Answer { public byte[] Data, Thresholds; public string Model, Serial; public int Rotation; }
+
+        // One ATA "data in" command wrapped for SCSI. Returns the 512 bytes the drive answered, or null.
+        static byte[] Ask(SafeFileHandle h, bool short12, byte command, byte feature)
+        {
+            bool smart = command == CmdSmart;
+            byte lbaMid = (byte)(smart ? 0x4F : 0), lbaHigh = (byte)(smart ? 0xC2 : 0);   // SMART's required signature
+            // protocol 4 = PIO data-in; 0x0E = from the drive, length given by the sector count, counted in blocks
+            byte[] cdb = short12
+                ? new byte[] { 0xA1, 4 << 1, 0x0E, feature, 1, 0, lbaMid, lbaHigh, 0, command, 0, 0 }
+                : new byte[] { 0x85, 4 << 1, 0x0E, 0, feature, 0, 1, 0, 0, 0, lbaMid, 0, lbaHigh, 0, command, 0 };
+
+            // Windows' SCSI_PASS_THROUGH structure, followed by room for sense data and the sector
+            bool x64 = IntPtr.Size == 8;
+            int header = x64 ? 56 : 44, dataAt = header + SenseSize, total = dataAt + SectorSize;
+            IntPtr buf = Marshal.AllocHGlobal(total);
+            try
+            {
+                Marshal.Copy(new byte[total], 0, buf, total);
+                Marshal.WriteInt16(buf, 0, (short)header);
+                Marshal.WriteByte(buf, 6, (byte)cdb.Length);
+                Marshal.WriteByte(buf, 7, SenseSize);
+                Marshal.WriteByte(buf, 8, 1);                      // data comes in
+                Marshal.WriteInt32(buf, 12, SectorSize);
+                Marshal.WriteInt32(buf, 16, 10);                   // give up after 10 seconds
+                Marshal.WriteIntPtr(buf, x64 ? 24 : 20, (IntPtr)dataAt);
+                Marshal.WriteInt32(buf, x64 ? 32 : 24, header);    // where sense data goes
+                Marshal.Copy(cdb, 0, IntPtr.Add(buf, x64 ? 36 : 28), cdb.Length);
+                int got;
+                if (!DeviceIoControl(h, IOCTL_SCSI_PASS_THROUGH, buf, total, buf, total, out got, IntPtr.Zero)) return null;
+                if (Marshal.ReadByte(buf, 2) != 0) return null;    // the bridge or drive refused
+                byte[] sector = new byte[SectorSize];
+                Marshal.Copy(IntPtr.Add(buf, dataAt), sector, 0, SectorSize);
+                return sector.Any(x => x != 0) ? sector : null;
+            }
+            finally { Marshal.FreeHGlobal(buf); }
+        }
+
+        static bool ChecksumOk(byte[] b) { int s = 0; foreach (byte x in b) s += x; return (s & 0xFF) == 0; }
+
+        // IDENTIFY text is space padded, with the two bytes of every word swapped
+        static string Text(byte[] b, int word, int words)
+        {
+            StringBuilder t = new StringBuilder();
+            for (int i = 0; i < words; i++) { t.Append((char)b[(word + i) * 2 + 1]); t.Append((char)b[(word + i) * 2]); }
+            return new string(t.ToString().Where(c => c >= ' ' && c < 127).ToArray()).Trim();
+        }
+
+        public static Answer Read(string diskNumber)
+        {
+            using (SafeFileHandle h = CreateFile(@"\\.\PhysicalDrive" + diskNumber, GENERIC_READ | GENERIC_WRITE, SHARE_READ_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero))
+            {
+                if (h.IsInvalid) return null;
+                foreach (bool short12 in new bool[] { false, true })   // bridges accept one wrapping or the other
+                {
+                    byte[] data = Ask(h, short12, CmdSmart, SmartReadData);
+                    if (data == null || !ChecksumOk(data)) continue;   // never trust a table that does not add up
+                    Answer a = new Answer { Data = data, Thresholds = Ask(h, short12, CmdSmart, SmartReadThresholds) };
+                    byte[] id = Ask(h, short12, CmdIdentify, 0);
+                    if (id != null) { a.Serial = Text(id, 10, 10); a.Model = Text(id, 27, 20); a.Rotation = id[434] | (id[435] << 8); }
+                    return a;
+                }
+                return null;
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ drive health (SMART)
 
     static class Health
@@ -376,7 +479,13 @@ namespace DriveWatch
         }
 
         // ---- rate of change: a small count that holds steady is fine; a CLIMBING count is the problem
-        public static readonly Func<Reading, long> RA = r => r.Realloc, PE = r => r.Pending, UN = r => r.Uncorr, CR = r => r.Crc;
+        public static readonly Func<Reading, long> RA = r => r.Realloc, PE = r => r.Pending, UN = r => r.Uncorr, CR = r => r.Crc, WE = r => r.WinErr;
+
+        // Some totals are too big to ever call green, however long they have been steady.
+        public static bool TooMany(Func<Reading, long> sel, long count)
+        {
+            return (sel == RA && count >= 100) || (sel == PE && count >= Rules.RedJump);
+        }
 
         public static Func<Reading, long> SelFor(int attrId)
         {
@@ -474,8 +583,9 @@ namespace DriveWatch
             Smart s = d.Smart;
             if (s == null || !s.Ok) return 0;
             if (s.PredictFail || s.Attrs.Any(a => a.Thresh > 0 && a.Value > 0 && a.Value <= a.Thresh)) return 3;
-            if (Climbing(d, RA) || Climbing(d, PE) || Climbing(d, UN) || (s.Life >= 0 && s.Life <= 10)) return 3;
-            if (RoseRecently(d, RA) || RoseRecently(d, PE) || RoseRecently(d, UN) || RoseRecently(d, CR)
+            if (Climbing(d, RA) || Climbing(d, PE) || Climbing(d, UN) || Climbing(d, WE) || (s.Life >= 0 && s.Life <= 10)) return 3;
+            if (RoseRecently(d, RA) || RoseRecently(d, PE) || RoseRecently(d, UN) || RoseRecently(d, CR) || RoseRecently(d, WE)
+                || TooMany(RA, s.Reallocated) || TooMany(PE, s.Pending)
                 || PendingFresh(d) || (s.Life >= 0 && s.Life <= 20) || s.Temp >= TempLimit(d)) return 2;
             return 1;
         }
@@ -514,8 +624,8 @@ namespace DriveWatch
                             int tp = Int(rc["Temperature"]); r.Temp = tp > 0 && tp < 120 ? tp : -1;
                             long poh = Lng(rc["PowerOnHours"]); r.PowerOnHours = poh > 0 ? poh : -1;
                             int wear = Int(rc["Wear"]); r.Life = wear >= 0 && wear <= 100 ? 100 - wear : -1;
-                            long ue = Lng(rc["ReadErrorsUncorrected"]); r.Uncorrectable = ue >= 0 ? ue : -1;
-                            if (r.Temp >= 0 || r.PowerOnHours >= 0 || r.Life >= 0) rel[id] = r;
+                            long ue = Lng(rc["ReadErrorsUncorrected"]); r.WinErrors = ue >= 0 ? ue : -1;
+                            if (r.Temp >= 0 || r.PowerOnHours >= 0 || r.Life >= 0 || r.WinErrors >= 0) rel[id] = r;
                         }
                     }
                 }
@@ -536,6 +646,28 @@ namespace DriveWatch
                     if (s.Temp < 0) s.Temp = r.Temp;
                     if (s.PowerOnHours < 0) s.PowerOnHours = r.PowerOnHours;
                     if (s.Life < 0) s.Life = r.Life;
+                }
+                // a USB dock hides the real table from Windows: ask the drive itself
+                if (d.Bus == "USB" && (s == null || s.Source == "windows"))
+                {
+                    try
+                    {
+                        Sat.Answer a = Sat.Read(d.Index);
+                        Smart full = a == null ? null : Parse(a.Data, a.Thresholds);
+                        if (full != null)
+                        {
+                            if (!string.IsNullOrEmpty(a.Model)) { d.InnerModel = a.Model; d.InnerSerial = a.Serial; }
+                            if (a.Rotation == 1) d.Media = "SSD"; else if (a.Rotation > 1 && a.Rotation < 0xFFFF) d.Media = "HDD";
+                            if (r != null)
+                            {
+                                if (full.Temp < 0) full.Temp = r.Temp;
+                                if (full.PowerOnHours < 0) full.PowerOnHours = r.PowerOnHours;
+                                full.WinErrors = r.WinErrors;   // keep following Windows' count too: it has history
+                            }
+                            s = full;
+                        }
+                    }
+                    catch (Exception ex) { Persist.Log("Asking drive " + d.Letters + " through its dock failed: " + ex.Message); }
                 }
                 if (s == null)
                 {
@@ -732,9 +864,13 @@ namespace DriveWatch
             return Title(d) + (string.IsNullOrEmpty(d.Letters) ? "" : " (" + d.Letters + ")") + ", " + Fmt.Size(d.Size);
         }
         // What to call a drive: the nickname if there is one, else the model Windows reports.
+        public static string RealModel(Drive d)
+        {
+            return string.IsNullOrEmpty(d.InnerModel) ? d.Model : d.InnerModel;
+        }
         public static string Title(Drive d)
         {
-            return string.IsNullOrEmpty(d.Nickname) ? d.Model : d.Nickname;
+            return string.IsNullOrEmpty(d.Nickname) ? RealModel(d) : d.Nickname;
         }
     }
 
@@ -1065,7 +1201,7 @@ namespace DriveWatch
             bits.Add(Fmt.Size(d.Size));
             string kind = ((d.Bus ?? "") + " " + (d.Media ?? "")).Trim();
             if (kind.Length > 0) bits.Add(kind);
-            if (!string.IsNullOrEmpty(d.Nickname)) bits.Add(d.Model);   // the real model stays visible under a nickname
+            if (!string.IsNullOrEmpty(d.Nickname)) bits.Add(Fmt.RealModel(d));   // the real model stays visible under a nickname
             float subX = tx, subW = tw;
             if (!string.IsNullOrEmpty(d.Note))
             {
@@ -1075,7 +1211,7 @@ namespace DriveWatch
                 subX = tx + nw + 10 * u; subW = tw - nw - 10 * u;
             }
             if (!r.Live) bits.Add("last seen " + Fmt.When(Fmt.Parse(d.LastSeen)));
-            string sn = Fmt.ShortSerial(d.Serial); if (sn.Length > 0) bits.Add(sn);
+            string sn = Fmt.ShortSerial(d.InnerSerial ?? d.Serial); if (sn.Length > 0) bits.Add(sn);
             if (r.Live && !string.IsNullOrEmpty(d.Health) && d.Health != "Healthy") bits.Add("health: " + d.Health);
             Theme.Txt(g, string.Join("  \u00B7  ", bits.ToArray()), fSub, (r.Live && (d.Health == null || d.Health == "Healthy" || d.Health == "")) ? Theme.Muted : (r.Live ? Theme.Warn : Theme.Mix(Theme.Bad, Theme.Text, 0.55)), subX, top + 33 * u, subW);
 
@@ -1331,8 +1467,9 @@ namespace DriveWatch
             f.Smart = Sm("smart", 32, 24560, 220, 0, 0, 0, 5, -1);       Trend(f, 0, 32, i => 0, i => i >= 25 ? 0 : (i >= 20 ? 1 : (i >= 15 ? 2 : (i >= 10 ? 3 : (i >= 5 ? 4 : 5)))), -1);
             g.Smart = Sm("smart", 38, 38120, 265, 0, 0, 0, 0, -1);       Trend(g, 4, 38, i => 0, i => 0, -1);
             h.Smart = Sm("smart", 31, 14120, 150, 0, 0, 0, 0, 88);       Trend(h, 0, 31, i => 0, i => 0, 88);
-            j.Smart = Sm("windows", 29, 5120, -1, -1, -1, 16, -1, -1);   Trend(j, 0, 29, i => -1, i => -1, -1);
-            foreach (Reading t in j.Trend) t.Uncorr = string.CompareOrdinal(t.Date, D(2)) >= 0 ? 16 : 0;   // 16 errors found in one go
+            j.Smart = Sm("windows", 29, 5120, -1, -1, -1, -1, -1, -1);   Trend(j, 0, 29, i => -1, i => -1, -1);
+            j.Smart.WinErrors = 16;
+            foreach (Reading t in j.Trend) { t.Uncorr = -1; t.WinErr = string.CompareOrdinal(t.Date, D(2)) >= 0 ? 16 : 0; }   // 16 errors found in one go
             foreach (Drive x in new Drive[] { c, d, e, f, g, h, j }) s.Drives[x.Key] = x;
 
             // 30 days of daily checks: the archive drive has been gone for the last 4, the old-backups drive had one slow morning
@@ -1524,8 +1661,9 @@ namespace DriveWatch
             object[][] counters = {
                 new object[] { "reallocated sectors", Health.RA, s.Reallocated },
                 new object[] { "sectors waiting to be remapped", Health.PE, s.Pending },
-                new object[] { s.Source == "windows" ? "uncorrected read errors" : "uncorrectable sectors", Health.UN, s.Uncorrectable },
-                new object[] { "cable errors", Health.CR, s.Crc } };
+                new object[] { "uncorrectable sectors", Health.UN, s.Uncorrectable },
+                new object[] { "cable errors", Health.CR, s.Crc },
+                new object[] { "uncorrected read errors (Windows' count)", Health.WE, s.WinErrors } };
             DateTime redUntil = DateTime.MinValue, yellowUntil = DateTime.MinValue;
             foreach (object[] c in counters)
             {
@@ -1539,6 +1677,7 @@ namespace DriveWatch
                     if (heat == 3 && Health.RedUntil(d, sel) > redUntil) redUntil = Health.RedUntil(d, sel);
                     if (Health.AmberUntil(d, sel) > yellowUntil) yellowUntil = Health.AmberUntil(d, sel);
                 }
+                else if (Health.TooMany(sel, cur)) bits.Add(cur.ToString("N0", CultureInfo.InvariantCulture) + " " + name + " (too many to call this drive healthy)");
                 else if (cur > 0 && sel == Health.PE && Health.PendingFresh(d)) bits.Add(cur + (cur == 1 ? " sector" : " sectors") + " waiting to be remapped (these usually clear or get remapped; watch whether it grows)");
                 else if (cur > 0) notes.Add(cur + " " + name + ", steady for " + Math.Max(1, Health.SteadyDays(d, sel)) + " days");
             }
@@ -1579,7 +1718,7 @@ namespace DriveWatch
                 }
                 else if (val > 0)
                 {
-                    c = sel == Health.PE && Health.PendingFresh(d) ? Theme.Warn : Theme.Text;
+                    c = Health.TooMany(sel, val) || (sel == Health.PE && Health.PendingFresh(d)) ? Theme.Warn : Theme.Text;
                     sub = d.Trend.Count(t => sel(t) >= 0) < 2 ? "watching for changes" : "steady for " + Math.Max(1, Health.SteadyDays(d, sel)) + " days";
                 }
                 else c = Theme.Ok;
@@ -1594,7 +1733,8 @@ namespace DriveWatch
             if (s == null || !s.Ok) return r;
             if (s.Reallocated >= 0) r.Add(new object[] { "REALLOCATED SECTORS", s.Reallocated, Health.RA });
             if (s.Pending >= 0) r.Add(new object[] { "PENDING SECTORS", s.Pending, Health.PE });
-            if (s.Uncorrectable >= 0) r.Add(new object[] { s.Source == "windows" ? "UNCORRECTED READ ERRORS" : "UNCORRECTABLE SECTORS", s.Uncorrectable, Health.UN });
+            if (s.Uncorrectable >= 0) r.Add(new object[] { "UNCORRECTABLE SECTORS", s.Uncorrectable, Health.UN });
+            if (s.WinErrors >= 0) r.Add(new object[] { "UNCORRECTED READ ERRORS (WINDOWS' COUNT)", s.WinErrors, Health.WE });
             if (s.Crc >= 0) r.Add(new object[] { "CABLE (CRC) ERRORS", s.Crc, Health.CR });
             return r;
         }
@@ -1716,9 +1856,10 @@ namespace DriveWatch
             float tw = g.MeasureString(title, fT).Width - 8 * u;
             if (!string.IsNullOrEmpty(d.Letters)) Theme.Txt(g, d.Letters.Replace(" ", "  "), fB, Theme.Accent, mx + tw + 10 * u, y + 6 * u, 200 * u);
             y += 38 * u;
-            Theme.Txt(g, d.Model + "  ·  " + Fmt.Size(d.Size) + "  ·  " + ((d.Bus ?? "") + " " + (d.Media ?? "")).Trim() + "  ·  serial " + (string.IsNullOrEmpty(d.Serial) ? "(none)" : d.Serial), fS, Theme.Muted, mx, y, w);
+            string serial = d.InnerSerial ?? d.Serial;
+            Theme.Txt(g, Fmt.RealModel(d) + "  ·  " + Fmt.Size(d.Size) + "  ·  " + ((d.Bus ?? "") + " " + (d.Media ?? "")).Trim() + "  ·  serial " + (string.IsNullOrEmpty(serial) ? "(none)" : serial), fS, Theme.Muted, mx, y, w);
             y += 24 * u;
-            Theme.Txt(g, have ? "Read " + Fmt.When(Fmt.Parse(s.ReadAt)) + (s.Source == "windows" ? "  ·  basic Windows counters only (this drive does not give the full table)" : "  ·  full drive health table") : "No health reading", fSm, Theme.Muted, mx, y, w);
+            Theme.Txt(g, have ? "Read " + Fmt.When(Fmt.Parse(s.ReadAt)) + (s.Source == "windows" ? "  ·  basic Windows counters only (this drive does not give the full table)" : "  ·  full drive health table" + (string.IsNullOrEmpty(d.InnerModel) ? "" : ", asked through the dock (Windows calls it " + d.Model + ")")) : "No health reading", fSm, Theme.Muted, mx, y, w);
             y += 28 * u;
 
             int lv; string verdict = Verdict(out lv);
@@ -1745,7 +1886,8 @@ namespace DriveWatch
                 y += th + gap;
                 Counter(g, new RectangleF(mx, y, tileW, th), "Reallocated sectors", s.Reallocated, Health.RA, "none: bad spots swapped out");
                 Counter(g, new RectangleF(mx + (tileW + gap), y, tileW, th), "Pending sectors", s.Pending, Health.PE, "none: nothing waiting");
-                Counter(g, new RectangleF(mx + 2 * (tileW + gap), y, tileW, th), s.Source == "windows" ? "Uncorrected reads" : "Uncorrectable", s.Uncorrectable, Health.UN, "none: nothing lost");
+                if (s.Source == "windows") Counter(g, new RectangleF(mx + 2 * (tileW + gap), y, tileW, th), "Uncorrected reads", s.WinErrors, Health.WE, "none: nothing lost");
+                else Counter(g, new RectangleF(mx + 2 * (tileW + gap), y, tileW, th), "Uncorrectable", s.Uncorrectable, Health.UN, "none: nothing lost");
                 Counter(g, new RectangleF(mx + 3 * (tileW + gap), y, tileW, th), "Cable errors (CRC)", s.Crc, Health.CR, "none: cable looks fine");
                 y += th + 12 * u;
 
@@ -2337,14 +2479,26 @@ namespace DriveWatch
             if (cur == null || !cur.Ok) return;
             Smart prev = k.Smart;
 
+            // A dock that usually answers may miss one: keep the last full table, take what Windows did say.
+            if (prev != null && prev.Source == "smart" && cur.Source == "windows")
+            {
+                Smart kept = prev.Copy();
+                if (cur.WinErrors >= 0) kept.WinErrors = cur.WinErrors;
+                if (cur.Temp >= 0) kept.Temp = cur.Temp;
+                k.SmartWhy = "The drive did not answer through its dock this time; showing the last full reading.";
+                cur = kept;
+            }
+            bool firstFullTable = cur.Source == "smart" && (prev == null || prev.Source == "windows");
+
             // today's reading goes into the daily trend first, so the rate rules can see it
             string today = Fmt.DayKey(now);
             Reading before = k.Trend.LastOrDefault();
-            Reading rd = new Reading { Date = today, Temp = cur.Temp, Life = cur.Life, Poh = cur.PowerOnHours, Realloc = cur.Reallocated, Pending = cur.Pending, Uncorr = cur.Uncorrectable, Crc = cur.Crc, At = Fmt.Iso(now) };
+            Reading rd = new Reading { Date = today, Temp = cur.Temp, Life = cur.Life, Poh = cur.PowerOnHours, Realloc = cur.Reallocated, Pending = cur.Pending, Uncorr = cur.Uncorrectable, Crc = cur.Crc, WinErr = cur.WinErrors, At = Fmt.Iso(now) };
             if (before != null)
             {
                 bool rose = (before.Realloc >= 0 && rd.Realloc > before.Realloc) || (before.Pending >= 0 && rd.Pending > before.Pending)
-                    || (before.Uncorr >= 0 && rd.Uncorr > before.Uncorr) || (before.Crc >= 0 && rd.Crc > before.Crc);
+                    || (before.Uncorr >= 0 && rd.Uncorr > before.Uncorr) || (before.Crc >= 0 && rd.Crc > before.Crc)
+                    || (before.WinErr >= 0 && rd.WinErr > before.WinErr);
                 // remember the window in which a rise happened, and keep it through later checks the same day
                 if (before.Date == today && before.Found != null) { rd.Found = before.Found; rd.Since = before.Since; }
                 else if (rose) { rd.Found = rd.At; rd.Since = before.At ?? before.Date; }
@@ -2359,11 +2513,16 @@ namespace DriveWatch
             {
                 Rise(k, "Sectors the drive had to remap (reallocated)", prev.Reallocated, cur.Reallocated, Health.RA, now);
                 Rise(k, "Sectors waiting to be remapped (unreadable right now)", prev.Pending, cur.Pending, Health.PE, now);
-                Rise(k, cur.Source == "windows" ? "Uncorrected read errors" : "Sectors that could not be corrected", prev.Uncorrectable, cur.Uncorrectable, Health.UN, now);
+                Rise(k, "Sectors that could not be corrected", prev.Uncorrectable, cur.Uncorrectable, Health.UN, now);
                 Rise(k, "Cable/connection errors (often a loose or bad cable)", prev.Crc, cur.Crc, Health.CR, now);
+                Rise(k, "Uncorrected read errors (Windows' count)", prev.WinErrors, cur.WinErrors, Health.WE, now);
             }
-            else if (cur.Pending > 0)
-                AddHealth(k, "Had " + cur.Pending + " sectors waiting to be remapped when first checked. These often clear by themselves; what matters is whether the number keeps growing.", false, now);
+            if (firstFullTable && (cur.Pending > 0 || cur.Reallocated > 0))
+            {
+                bool many = Health.TooMany(Health.PE, cur.Pending) || Health.TooMany(Health.RA, cur.Reallocated);
+                AddHealth(k, "First look at the full health table: " + Math.Max(0, cur.Reallocated) + " reallocated and " + Math.Max(0, cur.Pending) + " pending sectors."
+                    + (many ? " That is a lot. Make sure anything on this drive that matters is copied elsewhere." : " What matters is whether these grow."), many, now);
+            }
             int lim = Health.TempLimit(k);
             if (cur.Temp >= lim && (prev == null || prev.Temp < lim))
                 AddHealth(k, "Reached " + cur.Temp + "°C (the warning level for this drive is " + lim + "°C).", false, now);
@@ -2412,7 +2571,8 @@ namespace DriveWatch
                     k.SmartWhy = d.SmartWhy;
                     ApplyHealth(k, d.Smart, now);
                     k.Model = d.Model; k.Serial = d.Serial; k.Size = d.Size; k.Letters = d.Letters;
-                    k.Bus = d.Bus; k.Media = d.Media; k.Health = d.Health; k.LastSeen = Fmt.Iso(now);
+                    k.Bus = d.Bus; if (!string.IsNullOrEmpty(d.Media)) k.Media = d.Media; k.Health = d.Health; k.LastSeen = Fmt.Iso(now);
+                    if (!string.IsNullOrEmpty(d.InnerModel)) { k.InnerModel = d.InnerModel; k.InnerSerial = d.InnerSerial; }
                     live[d.Key] = k;
                 }
             }
@@ -2577,7 +2737,7 @@ namespace DriveWatch
                 f.Font = Theme.F(13, FontStyle.Regular); f.Icon = formIcon;
                 f.ClientSize = new Size(Theme.Sc(520), Theme.Sc(300));
                 int m = Theme.Sc(20), w = Theme.Sc(480);
-                Label info = new Label { Text = d.Model + "  ·  " + Fmt.Size(d.Size) + (string.IsNullOrEmpty(d.Letters) ? "" : "  ·  " + d.Letters) + "\n" + Fmt.ShortSerial(d.Serial),
+                Label info = new Label { Text = Fmt.RealModel(d) + "  ·  " + Fmt.Size(d.Size) + (string.IsNullOrEmpty(d.Letters) ? "" : "  ·  " + d.Letters) + "\n" + Fmt.ShortSerial(d.Serial),
                     ForeColor = Theme.Muted, BackColor = Color.Transparent, Location = new Point(m, Theme.Sc(16)), Size = new Size(w, Theme.Sc(44)) };
                 Label l1 = new Label { Text = "Nickname (shown as the drive's name)", ForeColor = Theme.Text, BackColor = Color.Transparent, Location = new Point(m, Theme.Sc(72)), AutoSize = true };
                 TextBox t1 = new TextBox { Text = nick, MaxLength = 60, Location = new Point(m, Theme.Sc(98)), Width = w, BackColor = Theme.Card, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
@@ -2713,7 +2873,7 @@ namespace DriveWatch
 
     static class Program
     {
-        public const string Version = "1.1.0";
+        public const string Version = "1.2.0";
         public const string HomePage = "https://github.com/imkevinc/drive-watch-365";
         public static bool Demo;                        // --demo: made-up drives, nothing is saved
         public static string RulesSnap;                 // --snap-rules: picture of the Settings window
@@ -2752,7 +2912,8 @@ namespace DriveWatch
                 foreach (Drive d in Scanner.Scan().OrderBy(x => x.Letters))
                 {
                     Smart s = d.Smart;
-                    lines.Add("== " + d.Model + " | " + d.Letters + " | " + d.Bus + " " + d.Media + " | " + (s != null ? "source=" + s.Source : "NO DATA: " + d.SmartWhy));
+                    lines.Add("== " + d.Model + " | " + d.Letters + " | " + d.Bus + " " + d.Media + " | " + (s != null ? "source=" + s.Source : "NO DATA: " + d.SmartWhy)
+                        + (d.InnerModel != null ? " | inside the dock: " + d.InnerModel : "") + (s != null && s.WinErrors >= 0 ? " | windowsReadErrors=" + s.WinErrors : ""));
                     if (s != null)
                     {
                         lines.Add("   temp=" + s.Temp + " poh=" + s.PowerOnHours + " cycles=" + s.PowerCycles + " realloc=" + s.Reallocated + " pending=" + s.Pending
